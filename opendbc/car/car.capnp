@@ -222,6 +222,9 @@ struct CarState {
   pedalCommandDi @75 :Float32;  # NAP: controller DI-domain command/seed; RESET wire frames carry zero
   pedalAuthorityFailed @76 :Bool;  # NAP: bounded pedal authority acquisition failed
   enableLongControl @77 :Bool;  # Pre-AP: FSM longitudinal intent; survives gas override
+  mapSpeedLimit @78 :Float32;  # NAP: debounced MCU map speed limit (m/s), 0 when none is usable
+  mapSpeedApplied @79 :Bool;  # NAP: a map-speed stalk pull just retargeted the set speed
+  mapSpeedUnavailable @80 :Bool;  # NAP: a map-speed stalk pull found no usable limit
 
   # cruise state
   cruiseState @10 :CruiseState;
