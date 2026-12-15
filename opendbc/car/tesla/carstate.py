@@ -80,6 +80,11 @@ class CarState(CarStateBase):
       self.pedal_authority_action = 0
       self.pedal_command_counter = 0
       self.pedal_first_enabled_mono_time = 0
+      self.v_cruise_actual_kph = 0.0  # DI stock-CC set speed read-back (no-pedal ACC)
+      self.di_cruise_state = "OFF"
+      self.prev_di_cruise_state = "OFF"
+      self.prev_di_cruise_set_raw = 0
+      self.last_cruise_set_change_ms = 0
       self.vdas_limited_accel = 0.0
       self.pedal_command_di = 0.0
 
