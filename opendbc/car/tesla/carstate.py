@@ -46,8 +46,8 @@ class CarState(CarStateBase):
     self.prev_cruise_buttons = 0
     self.msg_stw_actn_req = None  # Full STW_ACTN_RQ message for spoofing cancel commands
 
-    # Follow distance stalk tracking
-    self.prev_stalk_follow = 0
+    # Follow distance dial, None until its first reading this drive
+    self.prev_stalk_follow: int | None = None
     self.speed_units = "MPH"  # Updated from DI_state each frame
 
     # Pre-AP state (only instantiated for Pre-AP cars)

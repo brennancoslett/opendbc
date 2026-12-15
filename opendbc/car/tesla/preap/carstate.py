@@ -121,14 +121,17 @@ def update_preap(cs, can_parsers):
   cs.cruise_buttons = int(cp_chassis.vl["STW_ACTN_RQ"]["SpdCtrlLvr_Stat"])
   cs.msg_stw_actn_req = copy.copy(cp_chassis.vl["STW_ACTN_RQ"])
 
-  # Follow distance dial
-  if _nap_params is not None:
+  # Follow distance dial. Only a move of the dial overrides the NAP setting:
+  # the first reading after start is the baseline. Before the first
+  # STW_ACTN_RQ frame the parser reads 0 (= ACC_DIST_1), so frames not yet
+  # seen are skipped, or every start would reset the setting to 1.
+  if _nap_params is not None and cp_chassis.ts_nanos["STW_ACTN_RQ"]["DTR_Dist_Rq"] != 0:
     dtr_dist = int(cp_chassis.vl["STW_ACTN_RQ"]["DTR_Dist_Rq"])
-    if dtr_dist != 255:  # 255 = SNA
+    if dtr_dist != 255:  # 255 = SNA, as on cars without a distance dial
       stalk_follow = min((dtr_dist // 33) + 1, 7)
-      if stalk_follow != cs.prev_stalk_follow:
+      if cs.prev_stalk_follow is not None and stalk_follow != cs.prev_stalk_follow:
         _nap_params.put(NAPParamKeys.FOLLOW_DISTANCE, stalk_follow)
-        cs.prev_stalk_follow = stalk_follow
+      cs.prev_stalk_follow = stalk_follow
 
   curr_time_ms = _current_time_millis()
 
