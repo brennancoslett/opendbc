@@ -367,6 +367,7 @@ typedef struct {
   bool tesla_preap_pedal_tx_counter_seen;
   uint8_t tesla_preap_pedal_tx_counter;
   uint32_t tesla_preap_last_stalk_engage_us;
+  uint32_t tesla_preap_last_speed_button_tx_us;
   int tesla_preap_pedal_can;
 
   // radar GTW emulation: host donor config (0x560) and radar bring-up status
@@ -439,6 +440,7 @@ typedef struct {
   bool volkswagen_meb_alt_crc;
 
   bool tesla_preap_enable_pedal;
+  bool tesla_preap_no_pedal_acc;
   bool tesla_preap_radar_emulation;
   bool tesla_preap_pedal_calibration;
   uint8_t tesla_preap_pedal_bus;

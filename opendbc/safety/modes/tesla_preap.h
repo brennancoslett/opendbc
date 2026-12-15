@@ -46,6 +46,8 @@
 //   - AEB events blocked from openpilot
 //   - EPB_epasControl mode validation
 //   - Pedal TX gated by PREAP_FLAG_ENABLE_PEDAL + get_longitudinal_allowed()
+//   - Stalk speed-button TX (0x45) value-validated, no-pedal ACC-exclusive
+//     buttons gated by PREAP_FLAG_NO_PEDAL_ACC, and rate-limited while active
 //
 // Completely independent from tesla_legacy.h — has its own hooks struct,
 // counter/checksum functions, init, RX/TX/fwd hooks, and GTW emulation.
@@ -79,6 +81,7 @@ void can_set_checksum(CANPacket_t *packet);
 #define PREAP_FLAG_RADAR_EMULATION      2U
 // Leftover bit. Position comes from host 0x560, not this flag.
 #define PREAP_FLAG_RADAR_BEHIND_NOSECONE 4U
+#define PREAP_FLAG_NO_PEDAL_ACC         8U
 #define PREAP_FLAG_PEDAL_BUS_ZERO       (1U << 5)
 #define PREAP_FLAG_PEDAL_CALIBRATION    (1U << 6)
 #define PREAP_HANDS_ON_DISENGAGE_LEVEL  2
@@ -96,6 +99,19 @@ void can_set_checksum(CANPacket_t *packet);
 // writes to it are idempotent.
 
 #define PREAP_CANCEL_ECHO_WINDOW_US 600000U  // 600ms
+
+// No-pedal ACC speed-button TX backstop. RES_ACCEL_2ND/DECEL_2ND (UP_2ND/DN_2ND)
+// are only ever sent by the no-pedal ACC speed modulator (base engage/cancel/
+// renorm FSM uses CANCEL/SET_ACCEL/DECEL_SET exclusively, see stock_cc_spoofer.py)
+// so they're hard-blocked unless PREAP_FLAG_NO_PEDAL_ACC is set. All four speed-
+// adjust values are additionally rate-limited while no-pedal ACC is active, as a
+// panda-side floor under the python spacing gate (no_pedal_acc.py
+// AUTO_ACTION_SPACING_MS=600ms, the sender's minimum) -- set below it so python's
+// own spacing is what normally binds and this only catches a runaway/bugged
+// caller. Kept below python's value rather than equal to it, so clock jitter
+// between the two can't cause panda to block a send python thought was already
+// spaced out. CANCEL and MAIN are exempt: a cancel must never be delayed.
+#define PREAP_SPEED_BUTTON_TX_MIN_INTERVAL_US 300000U  // 300ms
 
 
 // Host→panda donor config. 0x560 never goes on the car; tesla_preap_tx_hook
@@ -833,6 +849,33 @@ static bool tesla_preap_tx_hook(const CANPacket_t *msg) {
     }
   }
 
+  // STW_ACTN_RQ (0x45): stalk-button spoof. See PREAP_FLAG_NO_PEDAL_ACC comment
+  // above for why RES_ACCEL_2ND/DECEL_2ND are flag-gated and all four speed-
+  // adjust values are rate-limited, while CANCEL/MAIN are not.
+  if (msg->addr == 0x45U) {
+    uint32_t lever = msg->data[0] & 0x3FU;
+    bool valid_lever = (lever == 0U) || (lever == 1U) || (lever == 2U) ||
+                       (lever == 4U) || (lever == 8U) || (lever == 16U) || (lever == 32U);
+    if (!valid_lever) {
+      violation = true;
+    } else if ((lever == 4U) || (lever == 8U)) {
+      // RES_ACCEL_2ND / DECEL_2ND: no-pedal ACC-exclusive
+      if (!safety_setup.tesla_preap_no_pedal_acc) {
+        violation = true;
+      }
+    } else {
+    }
+
+    if (!violation && safety_setup.tesla_preap_no_pedal_acc &&
+        ((lever == 4U) || (lever == 8U) || (lever == 16U) || (lever == 32U))) {
+      if ((safety_ts - safety.tesla_preap_last_speed_button_tx_us) < PREAP_SPEED_BUTTON_TX_MIN_INTERVAL_US) {
+        violation = true;
+      } else {
+        safety.tesla_preap_last_speed_button_tx_us = safety_ts;
+      }
+    }
+  }
+
   if (violation) {
     tx = false;
   }
@@ -864,6 +907,7 @@ static safety_config tesla_preap_init(uint16_t param) {
   safety_setup.tesla_preap_enable_pedal = GET_FLAG(param, PREAP_FLAG_ENABLE_PEDAL) && !safety_setup.tesla_preap_pedal_calibration && !mixed_calib;
   safety_setup.tesla_preap_radar_emulation = GET_FLAG(param, PREAP_FLAG_RADAR_EMULATION) && !safety_setup.tesla_preap_pedal_calibration && !mixed_calib;
   safety_setup.tesla_preap_pedal_bus = GET_FLAG(param, PREAP_FLAG_PEDAL_BUS_ZERO) ? 0U : 2U;
+  safety_setup.tesla_preap_no_pedal_acc = GET_FLAG(param, PREAP_FLAG_NO_PEDAL_ACC) && !safety_setup.tesla_preap_pedal_calibration && !mixed_calib;
 
   safety.tesla_preap_gear = 4;
   safety.tesla_preap_gear_prev = 4;
@@ -885,6 +929,7 @@ static safety_config tesla_preap_init(uint16_t param) {
   safety.tesla_preap_radar_status = 0;
   safety.tesla_preap_last_radar_signal = 0;
   safety.tesla_preap_last_stalk_engage_us = 0;
+  safety.tesla_preap_last_speed_button_tx_us = 0;
   safety.tesla_preap_radar_position = 0;
   safety.tesla_preap_radar_epas_type = 0;
   safety.tesla_preap_radar_vin_complete = 0;
