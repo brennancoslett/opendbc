@@ -2,7 +2,7 @@ from dataclasses import dataclass
 
 from opendbc.can.parser import CANParser
 from opendbc.car import Bus, structs
-from opendbc.car.tesla.values import DBC, CANBUS, CAR
+from opendbc.car.tesla.values import DBC, CANBUS, CAR, LEGACY_CARS
 from opendbc.car.interfaces import RadarInterfaceBase
 
 # Optional NAP config import (available on device/runtime)
@@ -92,7 +92,7 @@ class BoschTrackLifecycle:
       if track.missed_cycles > BOSCH_TRACK_MAX_MISSED_CYCLES:
         del self._slots[slot]
       else:
-        track.point.measured = False
+        track.point.deprecated.measured = False
       return
 
     if track is None or self._is_discontinuous(track.point, observation):
@@ -106,9 +106,9 @@ class BoschTrackLifecycle:
     track.point.dRel = observation.d_rel
     track.point.yRel = observation.y_rel
     track.point.vRel = observation.v_rel
-    track.point.aRel = observation.a_rel
-    track.point.yvRel = observation.yv_rel
-    track.point.measured = observation.measured
+    track.point.deprecated.aRel = observation.a_rel
+    track.point.deprecated.yvRel = observation.yv_rel
+    track.point.deprecated.measured = observation.measured
 
   @staticmethod
   def _is_discontinuous(point, observation):
@@ -118,7 +118,7 @@ class BoschTrackLifecycle:
             velocity_delta > BOSCH_TRACK_MAX_VELOCITY_DELTA_MPS)
 
 
-class RadarInterface(RadarInterfaceBase):
+class LegacyRadarInterface(RadarInterfaceBase):
   def __init__(self, CP):
     super().__init__(CP)
     self.CP = CP
@@ -178,10 +178,12 @@ class RadarInterface(RadarInterfaceBase):
     if self.trigger_msg not in self.updated_messages:
       return None
 
-    ret = structs.RadarData()
+    return self._update(self.rcp, self.updated_messages)
 
-    if self.rcp is None:
-      return ret
+  def _update(self, rcp, updated_messages):
+    if updated_messages is not self.updated_messages:
+      self.updated_messages = set(updated_messages)
+    ret = structs.RadarData()
 
     # Re-read every cycle: compiled params_pyx may not know the new key,
     # and the on-disk param is the source of truth when that throws.
@@ -251,9 +253,9 @@ class RadarInterface(RadarInterfaceBase):
       self.pts[i].dRel = msg_a['LongDist']
       self.pts[i].yRel = msg_a['LatDist'] + self.radar_offset
       self.pts[i].vRel = msg_a['LongSpeed']
-      self.pts[i].aRel = msg_a['LongAccel']
-      self.pts[i].yvRel = msg_b['LatSpeed']
-      self.pts[i].measured = bool(msg_a['Meas'])
+      self.pts[i].deprecated.aRel = msg_a['LongAccel']
+      self.pts[i].deprecated.yvRel = msg_b['LatSpeed']
+      self.pts[i].deprecated.measured = bool(msg_a['Meas'])
 
     ret.points = self.bosch_tracks.points if self.bosch_radar else list(self.pts.values())
     if self.bosch_radar and self.table_freeze is not None:
@@ -282,3 +284,72 @@ class RadarInterface(RadarInterfaceBase):
       yv_rel=self.radar_direction * msg_b['LatSpeed'],
       measured=bool(msg_a['Meas']),
     )
+
+
+# ---- upstream Model 3/Y radar ----
+
+RADAR_START_ADDR = 0x410
+RADAR_MSG_COUNT = 80  # 40 points * 2 messages each
+
+
+def get_radar_can_parser(CP):
+  if Bus.radar not in DBC[CP.carFingerprint]:
+    return None
+
+  messages = [('RadarStatus', 16)]
+  for i in range(RADAR_MSG_COUNT // 2):
+    messages.extend([
+      (f'RadarPoint{i}_A', 16),
+      (f'RadarPoint{i}_B', 16),
+    ])
+
+  return CANParser(DBC[CP.carFingerprint][Bus.radar], messages, 1)
+
+
+class RadarInterface(RadarInterfaceBase):
+  def __new__(cls, CP):
+    # NAP: the legacy S/X and pre-AP cars use the Bosch/Continental path above
+    if cls is RadarInterface and CP.carFingerprint in LEGACY_CARS:
+      return LegacyRadarInterface(CP)
+    return super().__new__(cls)
+
+  def __init__(self, CP):
+    super().__init__(CP)
+    self.rcp = None if CP.radarUnavailable else get_radar_can_parser(CP)
+    self.trigger_msg = RADAR_START_ADDR + RADAR_MSG_COUNT - 1
+
+  def _update(self, rcp, updated_messages):
+    ret = structs.RadarData()
+    if not rcp.can_valid:
+      ret.errors.canError = True
+
+    radar_status = rcp.vl['RadarStatus']
+    if radar_status['shortTermUnavailable']:
+      ret.errors.radarUnavailableTemporary = True
+    if radar_status['sensorBlocked'] or radar_status['vehDynamicsError']:
+      ret.errors.radarFault = True
+
+    for i in range(RADAR_MSG_COUNT // 2):
+      msg_a = rcp.vl[f'RadarPoint{i}_A']
+      msg_b = rcp.vl[f'RadarPoint{i}_B']
+
+      # Make sure msg A and B are together
+      if msg_a['Index'] != msg_b['Index2']:
+        continue
+
+      if not msg_a['Tracked']:
+        if i in self.pts:
+          del self.pts[i]
+        continue
+
+      if i not in self.pts:
+        self.pts[i] = structs.RadarData.RadarPoint()
+        self.pts[i].trackId = self.track_id
+        self.track_id += 1
+
+      self.pts[i].dRel = msg_a['LongDist']
+      self.pts[i].yRel = msg_a['LatDist']
+      self.pts[i].vRel = msg_a['LongSpeed']
+
+    ret.points = list(self.pts.values())
+    return ret

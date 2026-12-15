@@ -52,7 +52,7 @@ def _point_b():
 
 
 def _make_bosch_interface():
-  radar = radar_interface_module.RadarInterface.__new__(radar_interface_module.RadarInterface)
+  radar = radar_interface_module.LegacyRadarInterface.__new__(radar_interface_module.LegacyRadarInterface)
   radar.CP = SimpleNamespace()
   radar.continental_radar = False
   radar.bosch_radar = True
@@ -97,7 +97,7 @@ class TestBoschSlotLifecycle:
 
     assert len(coasted.points) == 1
     assert coasted.points[0].trackId == first.points[0].trackId
-    assert coasted.points[0].measured is False
+    assert coasted.points[0].deprecated.measured is False
 
   def test_two_invalid_frames_coast_then_third_expires(self):
     radar = _make_bosch_interface()
@@ -108,9 +108,9 @@ class TestBoschSlotLifecycle:
     expired = _run_cycle(radar, tracked=False)
 
     assert len(first_coast.points) == 1
-    assert first_coast.points[0].measured is False
+    assert first_coast.points[0].deprecated.measured is False
     assert len(second_coast.points) == 1
-    assert second_coast.points[0].measured is False
+    assert second_coast.points[0].deprecated.measured is False
     assert len(expired.points) == 0
 
   def test_plausible_return_preserves_identity(self):
@@ -122,7 +122,7 @@ class TestBoschSlotLifecycle:
 
     assert len(returned.points) == 1
     assert returned.points[0].trackId == first.points[0].trackId
-    assert returned.points[0].measured is True
+    assert returned.points[0].deprecated.measured is True
 
   @pytest.mark.parametrize(
     ("d_rel", "v_rel"),

@@ -3,8 +3,8 @@
 #include "opendbc/safety/declarations.h"
 
 // Legacy macros for Tinkla porting
-#define GET_BYTES_04(msg) ((msg)->data[0] | ((msg)->data[1] << 8) | ((msg)->data[2] << 16) | ((msg)->data[3] << 24))
-#define GET_BYTES_48(msg) ((msg)->data[4] | ((msg)->data[5] << 8) | ((msg)->data[6] << 16) | ((msg)->data[7] << 24))
+#define GET_BYTES_04(msg) ((uint32_t)(msg)->data[0] | ((uint32_t)(msg)->data[1] << 8) | ((uint32_t)(msg)->data[2] << 16) | ((uint32_t)(msg)->data[3] << 24))
+#define GET_BYTES_48(msg) ((uint32_t)(msg)->data[4] | ((uint32_t)(msg)->data[5] << 8) | ((uint32_t)(msg)->data[6] << 16) | ((uint32_t)(msg)->data[7] << 24))
 #define WORD_TO_BYTE_ARRAY(dst8, src32) 0[dst8] = ((src32) & 0xFFU); 1[dst8] = (((src32) >> 8U) & 0xFFU); 2[dst8] = (((src32) >> 16U) & 0xFFU); 3[dst8] = (((src32) >> 24U) & 0xFFU)
 
 // Forward declarations (these are defined in can_common.h, included after safety.h)
@@ -13,19 +13,9 @@ void can_send(CANPacket_t *to_push, uint8_t bus_number, bool skip_tx_hook);
 void can_set_checksum(CANPacket_t *packet);
 #endif
 
-static bool tesla_external_panda = false;
-static bool tesla_hw1 = false;
-static bool tesla_hw2 = false;
-static bool tesla_hw3 = false;
-
-static int chassis_bus = 0U;
-static int das_control_msg = 0x2bfU;
-static int di_torque1_msg = 0x106U;
-
-static bool tesla_legacy_stock_aeb = false;
-
-static bool tesla_legacy_stock_lkas = false;
-static bool tesla_legacy_stock_lkas_prev = false;
+// Parsed param lives in SafetySetup (safety_setup.tesla_legacy_*) and the
+// stock-feature latches in SafetyState (safety.tesla_legacy_*), so both
+// redundant copies track them.
 
 // Note: checksum/CRC functions that were here moved to tesla_preap.h
 // as preap_byte_sum_checksum() and preap_compute_crc8() respectively.
@@ -38,8 +28,8 @@ static void tesla_legacy_handle_forwarding(const CANPacket_t *to_fwd) {
 
   if (bus_num == 2) {
     bool forward = true;
-    if (!tesla_external_panda && !tesla_hw1 && (addr == 0x27dU)) forward = false;
-    if (!tesla_external_panda && (addr == 0x488U) && !tesla_legacy_stock_lkas) forward = true;
+    if (!safety_setup.tesla_legacy_external_panda && !safety_setup.tesla_legacy_hw1 && (addr == 0x27dU)) forward = false;
+    if (!safety_setup.tesla_legacy_external_panda && (addr == 0x488U) && !safety.tesla_legacy_stock_lkas) forward = true;
 
     if (forward) {
         CANPacket_t to_send;
@@ -54,8 +44,10 @@ static void tesla_legacy_handle_forwarding(const CANPacket_t *to_fwd) {
         WORD_TO_BYTE_ARRAY(&to_send.data[4], RDHR);
         WORD_TO_BYTE_ARRAY(&to_send.data[0], RDLR);
 #if defined(STM32H7) || defined(STM32F4)
-        can_set_checksum(&to_send);
-        can_send(&to_send, 0, true);
+        if (current_copy == &safety_a) {
+          can_set_checksum(&to_send);
+          can_send(&to_send, 0, true);
+        }
 #endif
     }
   }
@@ -63,39 +55,39 @@ static void tesla_legacy_handle_forwarding(const CANPacket_t *to_fwd) {
 
 static void tesla_legacy_rx_hook(const CANPacket_t *msg) {
   // Steering angle: (0.1 * val) - 819.2 in deg.
-  if (!tesla_external_panda && (msg->bus == 0U) && (msg->addr == 0x370U)) {
+  if (!safety_setup.tesla_legacy_external_panda && (msg->bus == 0U) && (msg->addr == 0x370U)) {
     // Store it 1/10 deg to match steering request
     const int angle_meas_new = (((msg->data[4] & 0x3FU) << 8) | msg->data[5]) - 8192U;
-    update_sample(&angle_meas, angle_meas_new);
+    update_sample(&safety.angle_meas, angle_meas_new);
 
     const int hands_on_level = msg->data[4] >> 6;  // handsOnLevel
     const int eac_status = msg->data[6] >> 5;      // eacStatus
     const int eac_error_code = msg->data[2] >> 4;  // eacErrorCode
 
     // Disengage on normal user override, or if high angle rate fault from user overriding extremely quickly
-    steering_disengage = (hands_on_level >= 3) || ((eac_status == 0) && (eac_error_code == 9));
+    safety.steering_disengage = (hands_on_level >= 3) || ((eac_status == 0) && (eac_error_code == 9));
   }
 
   // Vehicle speed (ESP_B: ESP_vehicleSpeed)
-  if ((!tesla_external_panda) && (msg->bus == chassis_bus) && (msg->addr == 0x155U)) {
+  if ((!safety_setup.tesla_legacy_external_panda) && (msg->bus == safety_setup.tesla_legacy_chassis_bus) && (msg->addr == 0x155U)) {
     // Vehicle speed: (0.01 * val) * KPH_TO_MS
     float speed = ((msg->data[6] | (msg->data[5] << 8)) * 0.01) * KPH_TO_MS;
     UPDATE_VEHICLE_SPEED(speed);
   }
 
   // Gas pressed
-  if ((tesla_external_panda || tesla_hw1) && (msg->bus == 0U) && (msg->addr == di_torque1_msg)) {
-    gas_pressed = msg->data[6] != 0U;
+  if ((safety_setup.tesla_legacy_external_panda || safety_setup.tesla_legacy_hw1) && (msg->bus == 0U) && (msg->addr == safety_setup.tesla_legacy_di_torque1_msg)) {
+    safety.gas_pressed = msg->data[6] != 0U;
   }
 
-  if (((tesla_external_panda) && (msg->bus == 0U) && (msg->addr == 0x1f8U)) ||
-     ((!tesla_external_panda) && (msg->bus == chassis_bus) && (msg->addr == 0x20aU))) {
-    brake_pressed = (((msg->data[0] & 0x0CU) >> 2) != 1U);
+  if (((safety_setup.tesla_legacy_external_panda) && (msg->bus == 0U) && (msg->addr == 0x1f8U)) ||
+     ((!safety_setup.tesla_legacy_external_panda) && (msg->bus == safety_setup.tesla_legacy_chassis_bus) && (msg->addr == 0x20aU))) {
+    safety.brake_pressed = (((msg->data[0] & 0x0CU) >> 2) != 1U);
   }
 
   // Cruise
-  if (((tesla_external_panda) && (msg->bus == 0U) && (msg->addr == 0x256U)) ||
-     ((!tesla_external_panda) && (msg->bus == chassis_bus) && (msg->addr == 0x368U))) {
+  if (((safety_setup.tesla_legacy_external_panda) && (msg->bus == 0U) && (msg->addr == 0x256U)) ||
+     ((!safety_setup.tesla_legacy_external_panda) && (msg->bus == safety_setup.tesla_legacy_chassis_bus) && (msg->addr == 0x368U))) {
       // Cruise state
       int cruise_state = (msg->data[1] >> 4) & 0x07U;
       bool cruise_engaged = (cruise_state == 2) ||  // ENABLED
@@ -103,30 +95,30 @@ static void tesla_legacy_rx_hook(const CANPacket_t *msg) {
                             (cruise_state == 4) ||  // OVERRIDE
                             (cruise_state == 6) ||  // PRE_FAULT
                             (cruise_state == 7);    // PRE_CANCEL
-      vehicle_moving = cruise_state != 3; // STANDSTILL
+      safety.vehicle_moving = cruise_state != 3; // STANDSTILL
       pcm_cruise_check(cruise_engaged);
    }
 
   if (msg->bus == 2U) {
     // DAS_control
-    if ((tesla_external_panda || tesla_hw1) && msg->addr == das_control_msg) {
+    if ((safety_setup.tesla_legacy_external_panda || safety_setup.tesla_legacy_hw1) && msg->addr == safety_setup.tesla_legacy_das_control_msg) {
       // "AEB_ACTIVE"
-      tesla_legacy_stock_aeb = (msg->data[2] & 0x03U) == 1U;
+      safety.tesla_legacy_stock_aeb = (msg->data[2] & 0x03U) == 1U;
     }
 
     // DAS_steeringControl
-    if (!tesla_external_panda && msg->addr == 0x488U) {
+    if (!safety_setup.tesla_legacy_external_panda && msg->addr == 0x488U) {
       int steering_control_type = msg->data[2] >> 6;
       bool tesla_legacy_stock_lkas_now = steering_control_type == 2;  // "LANE_KEEP_ASSIST"
 
       // Only consider rising edges while controls are not allowed
-      if (tesla_legacy_stock_lkas_now && !tesla_legacy_stock_lkas_prev && !controls_allowed) {
-        tesla_legacy_stock_lkas = true;
+      if (tesla_legacy_stock_lkas_now && !safety.tesla_legacy_stock_lkas_prev && !safety.controls_allowed) {
+        safety.tesla_legacy_stock_lkas = true;
       }
       if (!tesla_legacy_stock_lkas_now) {
-        tesla_legacy_stock_lkas = false;
+        safety.tesla_legacy_stock_lkas = false;
       }
-      tesla_legacy_stock_lkas_prev = tesla_legacy_stock_lkas_now;
+      safety.tesla_legacy_stock_lkas_prev = tesla_legacy_stock_lkas_now;
     }
   }
 }
@@ -156,7 +148,7 @@ static bool tesla_legacy_tx_hook(const CANPacket_t *msg) {
   bool violation = false;
 
   // Steering control: (0.1 * val) - 1638.35 in deg.
-  if (!tesla_external_panda && (msg->addr == 0x488U)) {
+  if (!safety_setup.tesla_legacy_external_panda && (msg->addr == 0x488U)) {
     // We use 1/10 deg as a unit here
     int raw_angle_can = ((msg->data[0] & 0x7FU) << 8) | msg->data[1];
     int desired_angle = raw_angle_can - 16384;
@@ -173,14 +165,14 @@ static bool tesla_legacy_tx_hook(const CANPacket_t *msg) {
       violation = true;
     }
 
-    if (tesla_legacy_stock_lkas) {
+    if (safety.tesla_legacy_stock_lkas) {
       // Don't allow any steering commands when stock LKAS is active
       violation = true;
     }
   }
 
   // DAS_control: longitudinal control message
-  if ((tesla_external_panda || tesla_hw1) && (msg->addr == das_control_msg)) {
+  if ((safety_setup.tesla_legacy_external_panda || safety_setup.tesla_legacy_hw1) && (msg->addr == safety_setup.tesla_legacy_das_control_msg)) {
     // No AEB events may be sent by openpilot
     int aeb_event = msg->data[2] & 0x03U;
     if (aeb_event != 0) {
@@ -188,7 +180,7 @@ static bool tesla_legacy_tx_hook(const CANPacket_t *msg) {
     }
 
     // Don't send long/cancel messages when the stock AEB system is active
-    if (tesla_legacy_stock_aeb) {
+    if (safety.tesla_legacy_stock_aeb) {
       violation = true;
     }
 
@@ -226,18 +218,18 @@ static bool tesla_legacy_fwd_hook(int bus_num, int addr) {
   if (bus_num == 2) {
     // DAS_steeringControl: OP TXs on all non-external variants (HW1, HW2/HW3 internal).
     // Block unless stock LKAS is active (safety passthrough: yield to stock LKAS).
-    if ((addr == 0x488) && !tesla_external_panda && !tesla_legacy_stock_lkas) {
+    if ((addr == 0x488) && !safety_setup.tesla_legacy_external_panda && !safety.tesla_legacy_stock_lkas) {
       return true;
     }
     // APS_eacMonitor: OP TXs on HW2/HW3 internal only (not HW1, not external).
     // Always block from bus 2 — stock doesn't send this message, OP is authoritative.
     // Matches Lukas's original tesla_raven_fwd_hook (unconditional block).
-    if ((addr == 0x27d) && !tesla_external_panda && !tesla_hw1) {
+    if ((addr == 0x27d) && !safety_setup.tesla_legacy_external_panda && !safety_setup.tesla_legacy_hw1) {
       return true;
     }
     // DAS_control: OP TXs on HW1 (0x2b9) or external panda (0x2bf).
     // Block unless stock AEB is active (safety passthrough: yield to stock AEB).
-    if ((addr == (int)das_control_msg) && (tesla_hw1 || tesla_external_panda) && !tesla_legacy_stock_aeb) {
+    if ((addr == (int)safety_setup.tesla_legacy_das_control_msg) && (safety_setup.tesla_legacy_hw1 || safety_setup.tesla_legacy_external_panda) && !safety.tesla_legacy_stock_aeb) {
       return true;
     }
   }
@@ -251,20 +243,20 @@ static safety_config tesla_legacy_init(uint16_t param) {
   const int TESLA_FLAG_HW3 = 16;
 
   // Extract flags
-  tesla_external_panda = GET_FLAG(param, TESLA_FLAG_EXTERNAL_PANDA);
-  tesla_hw1 = GET_FLAG(param, TESLA_FLAG_HW1);
-  tesla_hw2 = GET_FLAG(param, TESLA_FLAG_HW2);
-  tesla_hw3 = GET_FLAG(param, TESLA_FLAG_HW3);
+  safety_setup.tesla_legacy_external_panda = GET_FLAG(param, TESLA_FLAG_EXTERNAL_PANDA);
+  safety_setup.tesla_legacy_hw1 = GET_FLAG(param, TESLA_FLAG_HW1);
+  safety_setup.tesla_legacy_hw2 = GET_FLAG(param, TESLA_FLAG_HW2);
+  safety_setup.tesla_legacy_hw3 = GET_FLAG(param, TESLA_FLAG_HW3);
 
   // Initialize state variables
-  tesla_legacy_stock_aeb = false;
-  tesla_legacy_stock_lkas = false;
-  tesla_legacy_stock_lkas_prev = false;
-  chassis_bus = 0U;
-  di_torque1_msg = 0x106U;
+  safety.tesla_legacy_stock_aeb = false;
+  safety.tesla_legacy_stock_lkas = false;
+  safety.tesla_legacy_stock_lkas_prev = false;
+  safety_setup.tesla_legacy_chassis_bus = 0U;
+  safety_setup.tesla_legacy_di_torque1_msg = 0x106U;
 
   // Set DAS control message address
-  das_control_msg = tesla_external_panda ? 0x2bfU : 0x2b9U;
+  safety_setup.tesla_legacy_das_control_msg = safety_setup.tesla_legacy_external_panda ? 0x2bfU : 0x2b9U;
 
   // AP1+ message arrays
   static const CanMsg TESLA_TX_LEGACY_MSGS[] = {
@@ -282,14 +274,14 @@ static safety_config tesla_legacy_init(uint16_t param) {
   };
 
   // AP1+ RX check arrays
-  static RxCheck tesla_legacy_pt_rx_checks[] = {
+  static const RxCheck tesla_legacy_pt_rx_checks[] = {
     {.msg = {{0x106, 0, 8, 100U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},  // DI_torque1
     {.msg = {{0x1f8, 0, 8, 50U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // BrakeMessage
     {.msg = {{0x2bf, 2, 8, 25U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // DAS_control
     {.msg = {{0x256, 0, 8, 10U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // DI_state
   };
 
-  static RxCheck tesla_legacy_hw1_rx_checks[] = {
+  static const RxCheck tesla_legacy_hw1_rx_checks[] = {
     {.msg = {{0x108, 0, 8, 100U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},  // DI_torque1
     {.msg = {{0x2b9, 2, 8, 25U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // DAS_control
     {.msg = {{0x370, 0, 8, 25U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // EPAS_sysStatus (25hz)
@@ -299,7 +291,7 @@ static safety_config tesla_legacy_init(uint16_t param) {
     {.msg = {{0x488, 2, 4, 50U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // DAS_steeringControl
   };
 
-  static RxCheck tesla_legacy_hw2_rx_checks[] = {
+  static const RxCheck tesla_legacy_hw2_rx_checks[] = {
     {.msg = {{0x370, 0, 8, 25U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // EPAS_sysStatus (25hz)
     {.msg = {{0x155, 0, 8, 50U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // ESP_private1
     {.msg = {{0x20a, 0, 8, 50U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // BrakeMessage
@@ -307,7 +299,7 @@ static safety_config tesla_legacy_init(uint16_t param) {
     {.msg = {{0x488, 2, 4, 50U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // DAS_steeringControl
   };
 
-  static RxCheck tesla_legacy_hw3_rx_checks[] = {
+  static const RxCheck tesla_legacy_hw3_rx_checks[] = {
     {.msg = {{0x370, 0, 8, 100U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // EPAS_sysStatus (100hz)
     {.msg = {{0x155, 1, 8, 50U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // ESP_private1
     {.msg = {{0x20a, 1, 8, 50U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // BrakeMessage
@@ -316,17 +308,17 @@ static safety_config tesla_legacy_init(uint16_t param) {
   };
 
   // Determine configuration based on hardware type
-  if (tesla_external_panda && (tesla_hw3 || tesla_hw2)) {
+  if (safety_setup.tesla_legacy_external_panda && (safety_setup.tesla_legacy_hw3 || safety_setup.tesla_legacy_hw2)) {
     return BUILD_SAFETY_CFG(tesla_legacy_pt_rx_checks, TESLA_LEGACY_PT_MSGS);
   }
 
-  if (tesla_hw3) {
-    chassis_bus = 1U;
+  if (safety_setup.tesla_legacy_hw3) {
+    safety_setup.tesla_legacy_chassis_bus = 1U;
     return BUILD_SAFETY_CFG(tesla_legacy_hw3_rx_checks, TESLA_TX_LEGACY_MSGS);
   }
 
-  if (tesla_hw1) {
-    di_torque1_msg = 0x108U;
+  if (safety_setup.tesla_legacy_hw1) {
+    safety_setup.tesla_legacy_di_torque1_msg = 0x108U;
     return BUILD_SAFETY_CFG(tesla_legacy_hw1_rx_checks, TESLA_TX_LEGACY_HW1_MSGS);
   }
 

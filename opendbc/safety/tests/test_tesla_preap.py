@@ -45,13 +45,19 @@ def _fix_das_checksum(msg):
   return addr, bytes(data), bus
 
 
+def _make_msg_fixed(packer, name, bus, values, fix_checksum):
+  """make_can_msg_safety with a checksum fixup (upstream dropped fix_checksum=)."""
+  addr, dat, bus = fix_checksum(packer.make_can_msg(name, bus, values))
+  return libsafety_py.make_CANPacket(addr, bus, dat)
+
+
 def _get_preap_vm():
   """Get VehicleModel matching PREAP_STEERING_PARAMS in tesla_preap.h."""
   from opendbc.car.tesla.interface import CarInterface
   return VehicleModel(CarInterface.get_non_essential_params("TESLA_MODEL_S_HW3"))
 
 
-class TeslaPreAPTestMixin(common.CarSafetyTest, common.AngleSteeringSafetyTest):
+class TeslaPreAPTestBase(common.CarSafetyTest, common.AngleSteeringSafetyTest):
   # Abstract base class — concrete subclasses (SteeringOnly, WithPedal) do the work.
   # __test__ = False prevents pytest from collecting this class directly (it still
   # gets collected via MRO without this, because CarSafetyTest is a TestCase).
@@ -103,8 +109,7 @@ class TeslaPreAPTestMixin(common.CarSafetyTest, common.AngleSteeringSafetyTest):
     if increment_timer:
       self.safety.set_timer(self.cnt_angle_cmd * int(1e6 / self.LATERAL_FREQUENCY))
       self.__class__.cnt_angle_cmd += 1
-    return self.packer.make_can_msg_safety("DAS_steeringControl", bus, values,
-                                           fix_checksum=_fix_das_checksum)
+    return _make_msg_fixed(self.packer, "DAS_steeringControl", bus, values, _fix_das_checksum)
 
   def _angle_meas_msg(self, angle, hands_on_level=0, eac_status=1, eac_error_code=0):
     values = {
@@ -115,8 +120,7 @@ class TeslaPreAPTestMixin(common.CarSafetyTest, common.AngleSteeringSafetyTest):
       "EPAS_sysStatusCounter": self.cnt_epas % 16,
     }
     self.__class__.cnt_epas += 1
-    return self.packer.make_can_msg_safety("EPAS_sysStatus", 0, values,
-                                           fix_checksum=_fix_epas_checksum)
+    return _make_msg_fixed(self.packer, "EPAS_sysStatus", 0, values, _fix_epas_checksum)
 
   def _user_brake_msg(self, brake):
     values = {"driverBrakeStatus": 2 if brake else 1}
@@ -416,7 +420,7 @@ class TeslaPreAPTestMixin(common.CarSafetyTest, common.AngleSteeringSafetyTest):
     raise NotImplementedError
 
 
-class TestTeslaPreAPSteeringOnly(TeslaPreAPTestMixin, unittest.TestCase):
+class TestTeslaPreAPSteeringOnly(TeslaPreAPTestBase, unittest.TestCase):
   """Pre-AP with no pedal — lateral only."""
   __test__ = True  # re-enable collection (mixin sets __test__=False)
 
@@ -446,12 +450,12 @@ class TestTeslaPreAPSteeringOnly(TeslaPreAPTestMixin, unittest.TestCase):
     # Tick 500ms after msgs — under the 1s min lag window for real checks but long
     # enough that a freq=0 divide-by-zero would have already tripped the pedal row.
     self.safety.set_timer(int(5e5))
-    self.safety.safety_tick_current_safety_config()
+    self.safety.safety_tick()
     self.assertTrue(self.safety.safety_config_valid(),
                     "rx_checks must stay valid without a pedal installed")
 
 
-class TestTeslaPreAPWithPedal(TeslaPreAPTestMixin, unittest.TestCase):
+class TestTeslaPreAPWithPedal(TeslaPreAPTestBase, unittest.TestCase):
   """Pre-AP with Comma Pedal enabled."""
   __test__ = True  # re-enable collection (mixin sets __test__=False)
 
@@ -487,6 +491,21 @@ class TestTeslaPreAPWithPedal(TeslaPreAPTestMixin, unittest.TestCase):
     # Use clearly pressed value when gas=True; clearly not pressed when gas=False.
     raw = self.PEDAL_RAW_CLEAR_PRESS if gas else 400
     return self._pedal_msg(raw)
+
+  def test_gas_pressed_bits(self):
+    # Upstream's generic sweep assumes "bigger physical magnitude = pressed", but the
+    # interceptor is a raw threshold (raw > 650) on a signal with a negative offset,
+    # so raw 0 decodes to a bigger magnitude than rest. Sweep the raw value instead:
+    # the boundary, every single bit, and the max.
+    raws = {0, 400, self.PEDAL_RAW_AT_REST_MAX, self.PEDAL_RAW_NOISE_THRESHOLD,
+            self.PEDAL_RAW_NOISE_THRESHOLD + 1, self.PEDAL_RAW_CLEAR_PRESS, 0xFFFF}
+    raws |= {1 << bit for bit in range(16)}
+    for raw in sorted(raws):
+      with self.subTest(raw=raw):
+        self._reset_safety_hooks()
+        dat = bytes([(raw >> 8) & 0xFF, raw & 0xFF, 0, 0, 0, 0])
+        self.assertTrue(self._rx(libsafety_py.make_CANPacket(0x552, 0, dat)))
+        self.assertEqual(raw > self.PEDAL_RAW_NOISE_THRESHOLD, self.safety.get_gas_pressed_prev())
 
   def test_pedal_allowed_with_flag(self):
     self._rx(self._pcm_status_msg(True))
@@ -795,9 +814,9 @@ class TestTeslaPreAPPedalCalibration(unittest.TestCase):
 
   def test_no_other_tx_or_authority(self):
     self._prime()
-    steer = self.packer.make_can_msg_safety("DAS_steeringControl", 0, {
+    steer = _make_msg_fixed(self.packer, "DAS_steeringControl", 0, {
       "DAS_steeringAngleRequest": 0, "DAS_steeringControlType": 1,
-    }, fix_checksum=_fix_das_checksum)
+    }, _fix_das_checksum)
     self.assertFalse(self._tx(steer))
     self.assertFalse(self._tx(self.packer.make_can_msg_safety("STW_ACTN_RQ", 0, {"SpdCtrlLvr_Stat": STALK_RWD_ENGAGE})))
     self.assertFalse(self._tx(libsafety_py.make_CANPacket(0x641, 1, bytes(8))))
@@ -815,9 +834,9 @@ class TestTeslaPreAPPedalCalibration(unittest.TestCase):
         self._prime()
         self.assertFalse(self._tx(self._gas(2, 1, 0)))
         self.assertFalse(self._tx(self._gas(2, 0, 0)))
-        steer = self.packer.make_can_msg_safety("DAS_steeringControl", 0, {
+        steer = _make_msg_fixed(self.packer, "DAS_steeringControl", 0, {
           "DAS_steeringAngleRequest": 0, "DAS_steeringControlType": 1,
-        }, fix_checksum=_fix_das_checksum)
+        }, _fix_das_checksum)
         self.assertFalse(self._tx(steer))
 
   def test_stale_window(self):
@@ -842,16 +861,16 @@ class TestTeslaPreAPPedalCalibration(unittest.TestCase):
 
   def test_rx_checks_valid_without_552(self):
     self._prime()
-    self._rx(self.packer.make_can_msg_safety("EPAS_sysStatus", 0, {
+    self._rx(_make_msg_fixed(self.packer, "EPAS_sysStatus", 0, {
       "EPAS_internalSAS": 0, "EPAS_handsOnLevel": 0, "EPAS_eacStatus": 1,
       "EPAS_eacErrorCode": 0, "EPAS_sysStatusCounter": 0,
-    }, fix_checksum=_fix_epas_checksum))
+    }, _fix_epas_checksum))
     self._rx(self.packer.make_can_msg_safety("DI_torque1", 0, {"DI_pedalPos": 0}))
     self._rx(self.packer.make_can_msg_safety("DI_state", 0, {"DI_state": 1}))
     self._rx(self.packer.make_can_msg_safety("GTW_carState", 0, {"DOOR_STATE_FL": 0}))
     self._rx(self.packer.make_can_msg_safety("STW_ACTN_RQ", 0, {"SpdCtrlLvr_Stat": 0}))
     self.safety.set_timer(int(5e5))
-    self.safety.safety_tick_current_safety_config()
+    self.safety.safety_tick()
     self.assertTrue(self.safety.safety_config_valid())
 
 
