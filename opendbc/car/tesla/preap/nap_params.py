@@ -12,6 +12,8 @@ class NAPParamKeys:
   # Longitudinal Control
   ADAPTIVE_ACCEL = "NAPAdaptiveAccel"
   PEDAL_ENABLED = "NAPPedalEnabled"
+  NO_PEDAL_ACC = "NAPNoPedalACCEnabled"
+  NO_PEDAL_ACC_BRAKE_CHIME = "NAPNoPedalACCBrakeChime"
   FOLLOW_DISTANCE = "NAPFollowDistance"
   # Pedal Hardware
   PEDAL_PROFILE = "NAPPedalProfile"
@@ -50,6 +52,8 @@ class NAPParamKeys:
 DEFAULTS = {
   NAPParamKeys.ADAPTIVE_ACCEL: True,
   NAPParamKeys.PEDAL_ENABLED: False,
+  NAPParamKeys.NO_PEDAL_ACC: False,
+  NAPParamKeys.NO_PEDAL_ACC_BRAKE_CHIME: False,
   NAPParamKeys.FOLLOW_DISTANCE: 1,
   NAPParamKeys.PEDAL_PROFILE: 4,
   NAPParamKeys.PEDAL_CAN_BUS: 2,

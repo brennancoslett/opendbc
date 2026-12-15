@@ -55,6 +55,7 @@ def update_preap(cs, can_parsers):
   ret.vEgo, ret.aEgo = cs.update_speed_kf(ret.vEgoRaw)
   curr_time_ms = _current_time_millis()
   use_pedal = nap_conf.use_pedal
+  no_pedal_acc = nap_conf.no_pedal_acc and not use_pedal
 
   pedal_pos = cp_pt.vl["DI_torque1"]["DI_pedalPos"]
 
@@ -139,12 +140,14 @@ def update_preap(cs, can_parsers):
   # DI cruise transitions, with the raw pedal signal -- cheap, and the record
   # that settled the pedal semantics and the DI_state field swap.
   if cs.di_cruise_state != cs.prev_di_cruise_state:
-    carlog.warning("PreAP DI cruise %s -> %s | DI_pedalPos=%.1f gasPressed=%s",
+    carlog.warning("PreAP DI cruise %s -> %s | DI_pedalPos=%.1f gasPressed=%s no_pedal_acc=%s",
                    cs.prev_di_cruise_state, cs.di_cruise_state,
-                   pedal_pos, ret.gasPressed)
+                   pedal_pos, ret.gasPressed, no_pedal_acc)
     cs.prev_di_cruise_state = cs.di_cruise_state
 
-  if cs.enableLongControl and use_pedal:
+  if cs.enableLongControl and (use_pedal or no_pedal_acc):
+    # Software-owned set speed: pedal target, or the no-pedal ACC ceiling.
+    # card.py's Pre-AP software-cruise path reads this back as vCruise.
     ret.cruiseState.speed = cs.pedal_speed_kph * CV.KPH_TO_MS
   # Bits 48-55 are the stock-CC set speed, so this no longer has to borrow the
   # cluster speed as a stand-in for it.
@@ -208,7 +211,7 @@ def update_preap(cs, can_parsers):
     cs.cruise_buttons, cs.prev_cruise_buttons, curr_time_ms,
     ret.vEgo, cs.speed_units, use_pedal, pedal_long_allowed,
     long_control_allowed, cs.real_brake_pressed, cs.di_cruise_state,
-    map_speed_target_kph)
+    map_speed_target_kph, no_pedal_acc=no_pedal_acc)
   # Suppress brakePressed so generic brake-disengage path doesn't kill lateral
   ret.brakePressed = False
   ret.buttonEvents = button_events
@@ -266,6 +269,7 @@ def update_preap(cs, can_parsers):
   ret.pedalMaxRegen = bool(getattr(cs, 'pedal_brake_required', False))
   ret.teslaCCEngaged = cs.pccEvent == "teslaCCEngaged"
   ret.teslaCCDisengaged = cs.pccEvent == "teslaCCDisengaged"
+  ret.noPedalAccBrakeHandoff = cs.pccEvent == "noPedalAccBrakeHandoff"
   ret.teslaCCNotArmed = (
     not nap_conf.use_pedal
     and cs.cruiseEnabled

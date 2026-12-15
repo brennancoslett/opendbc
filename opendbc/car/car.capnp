@@ -228,6 +228,7 @@ struct CarState {
   mapSpeedLimitDisplay @82 :Float32;  # NAP: MCU map speed limit for the readout (m/s), held across gaps, 0 when blank
   mapSpeedLimitHeld @83 :Bool;  # NAP: the readout is carrying a value the MCU has stopped reporting
   mapSpeedLimitRaw @84 :Float32;  # NAP: unfiltered UI_mppSpeedLimit (m/s), placeholder included, for diagnosing a wrong sign
+  noPedalAccBrakeHandoff @85 :Bool;  # NAP: no-pedal ACC CANCELed for a braking decision -- driver must brake
 
   # cruise state
   cruiseState @10 :CruiseState;

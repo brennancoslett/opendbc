@@ -40,8 +40,9 @@ class PreAPEngagement:
     self.preap_cc_cancel_needed = False
     self.preap_cc_engage_needed = False
     self.preap_last_cc_spoof_ms = 0
-    # Stamped when the spoofer TXes a speed-adjust button, so the RX echo of
-    # our own frame isn't mistaken for a human press.
+    # Stamped when the spoofer TXes a speed-adjust button (renorm, or a no-pedal
+    # ACC press), so the RX echo of our own frame isn't mistaken for a human
+    # press (see _is_speed_spoof_echo).
     self.preap_last_speed_spoof_ms = -10000
     self.pending_cancel_at_ms = 0
 
@@ -101,8 +102,11 @@ class PreAPEngagement:
   def process_buttons(self, cruise_buttons, prev_cruise_buttons, curr_time_ms,
                       v_ego, speed_units, use_pedal, pedal_long_allowed,
                       long_control_allowed, real_brake_pressed, di_cruise_state="OFF",
-                      map_speed_target_kph=0.0):
+                      map_speed_target_kph=0.0, no_pedal_acc=False):
     button_events = []
+    # No-pedal ACC and pedal long both own a software set-speed target
+    # (pedal_speed_kph). No-pedal ACC uses it as the set-speed ceiling.
+    long_target_owned = pedal_long_allowed or no_pedal_acc
     long_control_allowed = long_control_allowed and (not use_pedal or not real_brake_pressed)
 
     # Stalk-spoof intent flags are single-frame events. Clear at the top so
@@ -120,7 +124,7 @@ class PreAPEngagement:
       if self.enableDoublePull:
         self._handle_double_pull(curr_time_ms, v_ego, speed_units,
                                  use_pedal, pedal_long_allowed, long_control_allowed,
-                                 di_cruise_state, map_speed_target_kph)
+                                 di_cruise_state, map_speed_target_kph, no_pedal_acc)
       else:
         carlog.debug("STALK single-pull engage — full control")
         self.cruiseEnabled = True
@@ -129,17 +133,17 @@ class PreAPEngagement:
         self.enableJustCC = not long_control_allowed
         if pedal_long_allowed and self.enableLongControl:
           self._clear_pedal_unavailable()
-        if pedal_long_allowed and self.enableLongControl:
+        if long_target_owned and self.enableLongControl:
           self.pedal_speed_kph = self._capture_target_speed(v_ego, speed_units)
         else:
           self._clear_target_speed()
-          if not use_pedal and di_cruise_state == "STANDBY":
-            self.preap_cc_engage_needed = True
-            self.preap_last_cc_spoof_ms = curr_time_ms
+        if not use_pedal and di_cruise_state == "STANDBY":
+          self.preap_cc_engage_needed = True
+          self.preap_last_cc_spoof_ms = curr_time_ms
 
     if cruise_buttons != prev_cruise_buttons:
       be = self._make_button_event(cruise_buttons, prev_cruise_buttons, curr_time_ms,
-                                   v_ego, speed_units, use_pedal)
+                                   v_ego, speed_units, use_pedal, no_pedal_acc)
       button_events.append(be)
 
     # Double-pull window expired
@@ -147,10 +151,12 @@ class PreAPEngagement:
       if curr_time_ms - self.stalk_pull_time_ms > self.double_pull_window_ms:
         self.pending_enable = False
 
-    # Brake drops longitudinal while keeping lateral (pedal mode only).
+    # Brake drops longitudinal while keeping lateral. Pedal mode: NAP owns
+    # throttle and must let go. No-pedal ACC: the DI cancels stock CC natively
+    # on brake -- the FSM follows so ACC doesn't try to re-modulate a dead CC.
     # Use the level so engagement cannot acquire pedal authority under a
     # brake that was already held before the stalk request.
-    if use_pedal:
+    if use_pedal or no_pedal_acc:
       if real_brake_pressed and self.cruiseEnabled and self.enableLongControl:
         carlog.debug("BRAKE held — dropping longitudinal")
         self._drop_longitudinal_keep_lateral()
@@ -173,7 +179,7 @@ class PreAPEngagement:
 
   def _handle_double_pull(self, curr_time_ms, v_ego, speed_units,
                           use_pedal, pedal_long_allowed, long_control_allowed,
-                          di_cruise_state="OFF", map_speed_target_kph=0.0):
+                          di_cruise_state="OFF", map_speed_target_kph=0.0, no_pedal_acc=False):
     self.prev_stalk_pull_time_ms = self.stalk_pull_time_ms
     gap_ms = curr_time_ms - self.stalk_pull_time_ms
     self.stalk_pull_time_ms = curr_time_ms
@@ -199,11 +205,11 @@ class PreAPEngagement:
     # the one the road is posted at. Checked first so a fourth tap is never
     # swallowed by the third's behaviour.
     if double_pull and self.stalk_pull_count >= self.map_speed_pull_count:
-      if self._apply_map_speed_limit(use_pedal, pedal_long_allowed, map_speed_target_kph):
+      if self._apply_map_speed_limit(use_pedal, pedal_long_allowed, map_speed_target_kph, no_pedal_acc):
         return
 
     if double_pull and self.stalk_pull_count >= 3:
-      if self._resume_remembered_speed(use_pedal, pedal_long_allowed):
+      if self._resume_remembered_speed(use_pedal, pedal_long_allowed, no_pedal_acc):
         return
 
     if double_pull:
@@ -218,17 +224,21 @@ class PreAPEngagement:
       if pedal_long_allowed and self.enableLongControl:
         self.longCtrlEvent = "pccEnabled"
         self.pedal_speed_kph = self._capture_target_speed(v_ego, speed_units)
+      elif no_pedal_acc and self.enableLongControl:
+        # No-pedal ACC ceiling starts at the current speed, like pedal mode
+        self.pedal_speed_kph = self._capture_target_speed(v_ego, speed_units)
       else:
         self._clear_target_speed()
-        # Always fire engage_needed on a no-pedal double-pull. The first pull
-        # already fired an immediate cancel; even if di_cruise_state still
-        # reads ENABLED at this frame (CAN lag — DI hasn't observed the cancel
-        # yet), our cancel is in-flight and will land within ~100ms, dropping
-        # DI to STANDBY. The spoofer's ENGAGING phase exits cleanly if DI is
-        # observed ENABLED on any frame, so a no-op retry costs nothing.
-        if not use_pedal:
-          self.preap_cc_engage_needed = True
-          self.preap_last_cc_spoof_ms = curr_time_ms
+      # Always fire engage_needed on a no-pedal double-pull (plain stock CC
+      # and no-pedal ACC alike). The first pull already fired an immediate
+      # cancel; even if di_cruise_state still reads ENABLED at this frame
+      # (CAN lag -- DI hasn't observed the cancel yet), our cancel is
+      # in-flight and will land within ~100ms, dropping DI to STANDBY. The
+      # spoofer's ENGAGING phase exits cleanly if DI is observed ENABLED on
+      # any frame, so a no-op retry costs nothing.
+      if not use_pedal:
+        self.preap_cc_engage_needed = True
+        self.preap_last_cc_spoof_ms = curr_time_ms
     else:
       carlog.debug("STALK first pull — lateral only (window=%dms)", self.double_pull_window_ms)
       was_long_active = self.enableLongControl
@@ -250,6 +260,11 @@ class PreAPEngagement:
         self.preap_cc_cancel_needed = True
         self.preap_last_cc_spoof_ms = curr_time_ms
 
+  def _owns_set_speed(self, use_pedal, pedal_long_allowed, no_pedal_acc):
+    """Whether NAP, not the DI, owns the set speed: pedal long, or the no-pedal
+    ACC ceiling (which the controller walks the DI's set speed up to)."""
+    return ((use_pedal and pedal_long_allowed) or no_pedal_acc) and self.enableLongControl
+
   def stalk_burst_active(self, curr_time_ms):
     """Whether a run of stalk pulls is still resolving.
 
@@ -262,7 +277,7 @@ class PreAPEngagement:
       return False
     return (curr_time_ms - self.stalk_pull_time_ms) < self.double_pull_window_ms
 
-  def _resume_remembered_speed(self, use_pedal, pedal_long_allowed):
+  def _resume_remembered_speed(self, use_pedal, pedal_long_allowed, no_pedal_acc=False):
     """Retarget to the last set speed. Returns whether it applied.
 
     A plain double-pull captures the speed the car happens to be doing, which
@@ -271,7 +286,7 @@ class PreAPEngagement:
     only makes sense where NAP owns the target: in stock-CC mode the DI holds
     its own set speed and does its own resume.
     """
-    if not (use_pedal and pedal_long_allowed and self.enableLongControl):
+    if not self._owns_set_speed(use_pedal, pedal_long_allowed, no_pedal_acc):
       return False
     if self.last_set_speed_kph <= 0.0:
       return False
@@ -280,7 +295,7 @@ class PreAPEngagement:
     self.pedal_speed_kph = self.last_set_speed_kph
     return True
 
-  def _apply_map_speed_limit(self, use_pedal, pedal_long_allowed, map_speed_target_kph):
+  def _apply_map_speed_limit(self, use_pedal, pedal_long_allowed, map_speed_target_kph, no_pedal_acc=False):
     """Retarget to the map speed limit plus offset. Returns whether it applied.
 
     Same ownership guard as the resume: in stock-CC mode the DI holds the set
@@ -291,7 +306,7 @@ class PreAPEngagement:
     request for the posted speed with an unrelated one, and the driver would
     have no way to tell which of the two they got.
     """
-    if not (use_pedal and pedal_long_allowed and self.enableLongControl):
+    if not self._owns_set_speed(use_pedal, pedal_long_allowed, no_pedal_acc):
       return False
 
     if map_speed_target_kph <= 0.0:
@@ -306,7 +321,7 @@ class PreAPEngagement:
     return True
 
   def _make_button_event(self, cruise_buttons, prev_cruise_buttons, curr_time_ms,
-                         v_ego, speed_units, use_pedal):
+                         v_ego, speed_units, use_pedal, no_pedal_acc=False):
     be = structs.CarState.ButtonEvent()
     be.pressed = cruise_buttons != CruiseButtons.IDLE
     state = cruise_buttons if be.pressed else prev_cruise_buttons
@@ -344,35 +359,50 @@ class PreAPEngagement:
     elif CruiseButtons.is_accel(state):
       be.type = ButtonType.accelCruise
       if be.pressed:
-        self.last_stalk_non_cancel_ms = curr_time_ms
-        # No-pedal: the DI handles speed adjust natively from the driver's
-        # direct stalk message — NAP stays out. Only mutate our target when
-        # we own longitudinal (pedal mode, long active).
-        if use_pedal and self.enableLongControl:
-          speed_uom_kph = CV.MPH_TO_KPH if speed_units == "MPH" else 1.0
-          actual_kph = int(v_ego * CV.MS_TO_KPH / speed_uom_kph + 0.5) * speed_uom_kph
-          if state == CruiseButtons.RES_ACCEL:
-            self.pedal_speed_kph = max(self.pedal_speed_kph, actual_kph) + speed_uom_kph
-          else:
-            self.pedal_speed_kph = max(self.pedal_speed_kph, actual_kph) + 5 * speed_uom_kph
-          self.pedal_speed_kph = min(self.pedal_speed_kph, 270.0)
+        if self._is_speed_spoof_echo(no_pedal_acc, curr_time_ms):
+          be.type = ButtonType.unknown
+        else:
+          self.last_stalk_non_cancel_ms = curr_time_ms
+          # No-pedal: the DI handles speed adjust natively from the driver's
+          # direct stalk message -- NAP stays out. Mutate our target when we
+          # own a software set-speed (pedal long, or the no-pedal ACC ceiling,
+          # which must follow the DI so driver presses raise both together).
+          if (use_pedal or no_pedal_acc) and self.enableLongControl:
+            speed_uom_kph = CV.MPH_TO_KPH if speed_units == "MPH" else 1.0
+            actual_kph = int(v_ego * CV.MS_TO_KPH / speed_uom_kph + 0.5) * speed_uom_kph
+            if state == CruiseButtons.RES_ACCEL:
+              self.pedal_speed_kph = max(self.pedal_speed_kph, actual_kph) + speed_uom_kph
+            else:
+              self.pedal_speed_kph = max(self.pedal_speed_kph, actual_kph) + 5 * speed_uom_kph
+            self.pedal_speed_kph = min(self.pedal_speed_kph, 270.0)
 
     elif CruiseButtons.is_decel(state):
       be.type = ButtonType.decelCruise
       if be.pressed:
-        self.last_stalk_non_cancel_ms = curr_time_ms
-        if use_pedal and self.enableLongControl:
-          speed_uom_kph = CV.MPH_TO_KPH if speed_units == "MPH" else 1.0
-          if state == CruiseButtons.DECEL_SET:
-            self.pedal_speed_kph -= speed_uom_kph
-          else:
-            self.pedal_speed_kph -= 5 * speed_uom_kph
-          self.pedal_speed_kph = max(self.pedal_speed_kph, 0.0)
+        if self._is_speed_spoof_echo(no_pedal_acc, curr_time_ms):
+          be.type = ButtonType.unknown
+        else:
+          self.last_stalk_non_cancel_ms = curr_time_ms
+          if (use_pedal or no_pedal_acc) and self.enableLongControl:
+            speed_uom_kph = CV.MPH_TO_KPH if speed_units == "MPH" else 1.0
+            if state == CruiseButtons.DECEL_SET:
+              self.pedal_speed_kph -= speed_uom_kph
+            else:
+              self.pedal_speed_kph -= 5 * speed_uom_kph
+            self.pedal_speed_kph = max(self.pedal_speed_kph, 0.0)
 
     else:
       be.type = ButtonType.unknown
 
     return be
+
+  def _is_speed_spoof_echo(self, no_pedal_acc, curr_time_ms):
+    """A speed press arriving just after a no-pedal ACC spoof TX is our own echo.
+
+    A real human press inside the window is also swallowed -- acceptable: the
+    window is short and the driver's next press lands normally.
+    """
+    return no_pedal_acc and (curr_time_ms - self.preap_last_speed_spoof_ms) < SPOOF_ECHO_WINDOW_MS
 
   @staticmethod
   def _capture_target_speed(v_ego, speed_units):

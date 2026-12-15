@@ -5,11 +5,12 @@ from opendbc.car.lateral import apply_steer_angle_limits_vm
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.tesla.teslacan import TeslaCAN
 from opendbc.car.tesla.teslacan_legacy import TeslaCANRaven
-from opendbc.car.tesla.values import CarControllerParams, CANBUS, LEGACY_CARS, CAR
+from opendbc.car.tesla.values import CarControllerParams, CANBUS, LEGACY_CARS, CAR, CruiseButtons
 from opendbc.car.vehicle_model import VehicleModel
 from opendbc.car.tesla.preap.carcontroller import PreAPLongController, init_preap_can
 from opendbc.car.tesla.preap.nap_conf import nap_conf
 from opendbc.car.tesla.preap.stock_cc_spoofer import StockCCSpoofer
+from opendbc.car.tesla.preap.no_pedal_acc import NoPedalACCController
 
 
 def get_safety_CP():
@@ -38,6 +39,7 @@ class CarController(CarControllerBase):
       if CP.carFingerprint == CAR.TESLA_MODEL_S_PREAP:
         self.preap_long = PreAPLongController()
         self.stock_cc = StockCCSpoofer()
+        self.no_pedal_acc = NoPedalACCController()
         self.tesla_can = init_preap_can(dbc_names, self.packers)
         self.radar_vin_idx = 0
       else:
@@ -115,6 +117,27 @@ class CarController(CarControllerBase):
     # pedal mode wants to drop a running stock CC — consumed by stock_cc below.
     if self.CP.openpilotLongitudinalControl:
       can_sends.extend(self.preap_long.update(CC, CS, self.frame, self.tesla_can, CANBUS.party, now_nanos))
+
+    # No-pedal ACC: translate the planner's accel request into stock-CC
+    # set-speed button decisions and transmit them. Reaching here already means
+    # the mode is on: openpilotLongitudinalControl is only claimed for no-pedal
+    # ACC or the pedal (see preap/interface.py), and the pedal owns longitudinal
+    # when it is enabled. The pedal controller above requests no authority in
+    # this mode, so a fitted pedal passes the driver's own pedal through.
+    if self.CP.openpilotLongitudinalControl and not nap_conf.use_pedal:
+      vacc_button = self.no_pedal_acc.update(CC, CS, self.frame)
+      if vacc_button is not None:
+        if vacc_button == CruiseButtons.CANCEL:
+          CS.preap_cc_cancel_needed = True
+          if self.no_pedal_acc.brake_handoff_edge:
+            # Distinct "ACC can't slow -- you brake" chime at the decision moment
+            # (~200 ms before the DI actually drops). Set here, not in stock_cc,
+            # so it only fires when the cancel is really transmitted. Whether it
+            # sounds is the driver's choice (NAPNoPedalACCBrakeChime, checked
+            # in openpilot's car events); the edge itself is always logged.
+            CS.pccEvent = "noPedalAccBrakeHandoff"
+        else:
+          self.stock_cc.request_button(vacc_button)
 
     # Stock-CC stalk spoofs (CANCEL / SET_ACCEL). Independent of op-long —
     # the engagement FSM publishes its intent through CarState flags and the
