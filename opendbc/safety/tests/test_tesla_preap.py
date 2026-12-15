@@ -693,6 +693,18 @@ class TestTeslaPreAPWithPedal(TeslaPreAPTestBase, unittest.TestCase):
                      "ENABLE=0 with high GAS_COMMAND must be blocked (defense-in-depth)")
 
 
+class TestTeslaLegacyIgnition(common.CanIgnitionSafetyTest):
+  """GTW_status (0x348) on the chassis bus wakes pre-AP and HW1-3 S/X (was panda can_common.h on NAP)."""
+  DBC = "tesla_can"
+  IGNITION_VALUES = range(2)
+  IGNITION_ON_VALUES = {1}
+  IGNITION_COUNTER_MOD = 16
+  IGNITION_BUSES = (0, 1)
+
+  def _ignition_msg(self, value, counter=None, bus=0):
+    return self.packer.make_can_msg_safety("GTW_status", bus, {"GTW_driveRailReq": value, "GTW_statusCounter": counter or 0})
+
+
 class TestTeslaPreAPPedalCalibration(unittest.TestCase):
   TX_MSGS = [[0x551, 0], [0x551, 2]]
 
