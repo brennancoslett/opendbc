@@ -296,7 +296,7 @@ static void preap_radar_readdr(const CANPacket_t *src, uint16_t new_addr) {
   pkt.bus = 1;
   pkt.addr = new_addr;
   pkt.data_len_code = src->data_len_code;
-  for (int i = 0; i < GET_LEN(src); i++) {
+  for (uint32_t i = 0U; i < GET_LEN(src); i++) {
     pkt.data[i] = src->data[i];
   }
   if (current_copy == &safety_a) {
