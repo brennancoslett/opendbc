@@ -140,6 +140,18 @@ DECEL_DEMAND_THRESHOLD = -0.3   # m/s^2, planner is meaningfully asking to slow
 DECEL_UNMET_GAP = -0.3          # m/s^2, achieved decel falls short of demand by this much
 DECEL_CANCEL_SUSTAIN_S = 0.7    # s, held before handing off (hard braking bypasses via ACCEL_CANCEL_THRESHOLD)
 
+# Before the unmet-decel arm hands off, it tries one full-detent DN_2ND (-5 mph)
+# and gives the DI this long to answer it. The CANCEL drops stock CC for good:
+# the driver has to double-pull to get it back. Every unmet-decel CANCEL on drive
+# 00000156 (173.7, 253.5, 382.3, 433.4 s) came after a run of DN_1ST presses that
+# held the set only 1-2 mph under vEgo, where the DI's decel sat flat at about
+# -0.65 m/s^2 while the planner asked for -0.9 to -1.25. Whether a 5 mph gap gets
+# more decel out of the DI is not yet measured (the drive has no clean case), so
+# this is one step per demand episode, not a ladder, and the demand still has to
+# be met within the window or the CANCEL goes out as before. Hard braking
+# (ACCEL_CANCEL_THRESHOLD) still cancels at once.
+DECEL_STEP_ESCALATE_MS = 1200
+
 # The unmet-decel arm above infers "our steps are failing", which presupposes we
 # have been stepping. It must stay disarmed for this long after a driver stalk
 # speed action: lowering the set speed drops the planner's target instantly, so
@@ -198,8 +210,8 @@ TLM_PERIOD_IN_FRAMES = 20    # 5 Hz while modulating (fine enough for accel dyna
 TLM_PERIOD_OUT_FRAMES = 100  # 1 Hz otherwise, so non-engagement stays visible cheaply
 
 # reason values that count as "no-pedal ACC is operating"
-_ACTIVE_REASONS = ("active", "hard_brake_cancel", "sustained_decel_cancel", "human_holdoff", "auto_spacing",
-                   "detent_settle", "hold")
+_ACTIVE_REASONS = ("active", "hard_brake_cancel", "sustained_decel_cancel", "unmet_decel_step", "human_holdoff",
+                   "auto_spacing", "detent_settle", "hold")
 
 
 def _current_time_millis():
@@ -231,6 +243,8 @@ class NoPedalACCController:
     self._offset_kph = None
     # timestamp (ms) the current sustained-decel demand began; 0 = not pending
     self._decel_demand_start_ms = 0
+    # timestamp (ms) of the DN_2ND sent for the current unmet-decel episode; 0 = none yet
+    self._unmet_step_ms = 0
     # one-shot: True on the frame a braking-driven CANCEL first fires, so the
     # carcontroller can raise the distinct "you brake" handoff chime once.
     self._braking_cancel_prev = False
@@ -273,15 +287,18 @@ class NoPedalACCController:
     if not (getattr(CS, "cruiseEnabled", False) and getattr(CS, "enableLongControl", False)):
       self._reason = "not_op_long"
       self._decel_demand_start_ms = 0
+      self._unmet_step_ms = 0
       return None
     if not CC.longActive:
       self._reason = "not_long_active"
       self._decel_demand_start_ms = 0
+      self._unmet_step_ms = 0
       return None
     # Driver on the accelerator: the DI holds CC through it; stay out
     if CS.out.gasPressed:
       self._reason = "gas_pressed"
       self._decel_demand_start_ms = 0
+      self._unmet_step_ms = 0
       return None
     # Only modulate a running stock CC — engaging it is StockCCSpoofer's job,
     # and after a CANCEL the driver must double-pull to rearm (no autoresume)
@@ -289,6 +306,7 @@ class NoPedalACCController:
     if di_state != "ENABLED":
       self._reason = "di_" + str(di_state).lower()
       self._decel_demand_start_ms = 0
+      self._unmet_step_ms = 0
       return None
 
     now = _current_time_millis()
@@ -299,6 +317,7 @@ class NoPedalACCController:
     if CC.actuators.accel < ACCEL_CANCEL_THRESHOLD:
       self._reason = "hard_brake_cancel"
       self._decel_demand_start_ms = 0
+      self._unmet_step_ms = 0
       return CruiseButtons.CANCEL
 
     engagement = getattr(CS, "engagement", None)
@@ -331,10 +350,20 @@ class NoPedalACCController:
       if self._decel_demand_start_ms == 0:
         self._decel_demand_start_ms = now
       elif now - self._decel_demand_start_ms >= DECEL_CANCEL_SUSTAIN_S * 1000:
+        # Try a full-detent step first (DECEL_STEP_ESCALATE_MS); CANCEL only if
+        # the DI still doesn't deliver, or a step would cross the CC floor.
+        if self._unmet_step_ms == 0 and self._full_step_down_allowed(CS):
+          self._unmet_step_ms = now
+          self._reason = "unmet_decel_step"
+          return CruiseButtons.DECEL_2ND
+        if self._unmet_step_ms != 0 and now - self._unmet_step_ms < DECEL_STEP_ESCALATE_MS:
+          self._reason = "unmet_decel_step"
+          return None
         self._reason = "sustained_decel_cancel"
         return CruiseButtons.CANCEL
     else:
       self._decel_demand_start_ms = 0
+      self._unmet_step_ms = 0
 
     if now - last_human_ms < HUMAN_ACTION_HOLDOFF_MS:
       self._reason = "human_holdoff"
@@ -445,6 +474,13 @@ class NoPedalACCController:
     if floor_applied and CruiseButtons.is_accel(button):
       self.last_floor_climb_ms = now
     return button
+
+  @staticmethod
+  def _full_step_down_allowed(CS):
+    """A DN_2ND stays at or above the stock CC floor (the SCCM crash guard)."""
+    _, full_kph = get_cc_step_kph(CS.speed_units == "MPH")
+    cc_set_kph = getattr(CS, "v_cruise_actual_kph", 0.0)
+    return cc_set_kph - full_kph >= MIN_CRUISE_SPEED_MS * CV.MS_TO_KPH
 
   @staticmethod
   def _floor_climb_interval_ms(a_req, half_kph):

@@ -20,7 +20,7 @@ from opendbc.car.tesla.preap.stock_cc_spoofer import StockCCSpoofer
 from opendbc.car.tesla.preap.no_pedal_acc import (
   NoPedalACCController, MIN_CRUISE_SPEED_MS, HUMAN_ACTION_HOLDOFF_MS, AUTO_ACTION_SPACING_MS,
   DECEL_CANCEL_HUMAN_SETTLE_MS, FLOOR_CLIMB_MAX_INTERVAL_MS,
-  DECEL_DEMAND_THRESHOLD, DECEL_CANCEL_SUSTAIN_S,
+  DECEL_DEMAND_THRESHOLD, DECEL_CANCEL_SUSTAIN_S, DECEL_STEP_ESCALATE_MS,
 )
 from opendbc.car.tesla.values import CruiseButtons
 
@@ -237,11 +237,12 @@ class TestControllerGating:
     # or the settle window would have disabled it outright.
     cs = make_cs(v_ego=19.5, a_ego=0.06, cc_set_kph=62.8, ceiling_kph=64.4,
                  speed_units="MPH", last_human_ms=-100000)
-    btn = None
-    for frame in range(3):
-      btn = self.ctrl.update(make_cc(accel=-0.44), cs, frame=frame)
+    btns = []
+    for frame in range(8):
+      btns.append(self.ctrl.update(make_cc(accel=-0.44), cs, frame=frame))
       self.t_ms += 400
-    assert btn == CruiseButtons.CANCEL
+    assert CruiseButtons.DECEL_2ND in btns
+    assert btns[-1] == CruiseButtons.CANCEL
 
   def test_hard_braking_ignores_the_settle_window(self):
     # A real emergency must hand off instantly even mid-settle: the
@@ -347,13 +348,57 @@ class TestSustainedDecelCancel:
     import time
     vacc._current_time_millis = lambda: int(round(time.time() * 1000))
 
-  def test_sustained_decel_cancels(self):
-    cs = make_cs(cc_set_kph=108.0)
-    # First frame arms the sustain timer but does not cancel yet (still steps)
-    assert self.ctrl.update(make_cc(accel=-1.0), cs, frame=0) != CruiseButtons.CANCEL
-    # Same demand past the sustain window → CANCEL to regen coast
+  def _hold_past_sustain(self, cs, accel=-1.0):
+    """Arm the unmet-decel timer, then return the press once the sustain window has run."""
+    assert self.ctrl.update(make_cc(accel=accel), cs, frame=0) != CruiseButtons.CANCEL
     self.t_ms += int(DECEL_CANCEL_SUSTAIN_S * 1000) + 20
-    assert self.ctrl.update(make_cc(accel=-1.0), cs, frame=1) == CruiseButtons.CANCEL
+    return self.ctrl.update(make_cc(accel=accel), cs, frame=1)
+
+  def test_sustained_decel_steps_down_5_before_cancelling(self):
+    cs = make_cs(cc_set_kph=108.0)
+    # Past the sustain window: one full-detent step, not the CANCEL
+    assert self._hold_past_sustain(cs) == CruiseButtons.DECEL_2ND
+    # The DI gets DECEL_STEP_ESCALATE_MS to answer it: no more presses meanwhile
+    self.t_ms += DECEL_STEP_ESCALATE_MS - 100
+    assert self.ctrl.update(make_cc(accel=-1.0), cs, frame=2) is None
+    # Still unmet after the window → CANCEL to regen coast
+    self.t_ms += 200
+    assert self.ctrl.update(make_cc(accel=-1.0), cs, frame=3) == CruiseButtons.CANCEL
+
+  def test_step_that_works_does_not_cancel(self):
+    cs = make_cs(cc_set_kph=108.0)
+    assert self._hold_past_sustain(cs) == CruiseButtons.DECEL_2ND
+    # The DI answers the 5 mph step: the car now tracks the demand
+    cs = make_cs(cc_set_kph=100.0, a_ego=-0.95)
+    for i in range(8):
+      self.t_ms += 300
+      assert self.ctrl.update(make_cc(accel=-1.0), cs, frame=2 + i) != CruiseButtons.CANCEL
+
+  def test_new_unmet_episode_gets_its_own_step(self):
+    cs = make_cs(cc_set_kph=108.0)
+    assert self._hold_past_sustain(cs) == CruiseButtons.DECEL_2ND
+    # demand met for a while (episode over) ...
+    self.t_ms += 2000
+    self.ctrl.update(make_cc(accel=-1.0), make_cs(cc_set_kph=100.0, a_ego=-1.0), frame=2)
+    # ... then unmet again later: a fresh step, not straight to CANCEL
+    self.t_ms += 2000
+    cs = make_cs(cc_set_kph=100.0)
+    assert self.ctrl.update(make_cc(accel=-1.0), cs, frame=3) != CruiseButtons.CANCEL
+    self.t_ms += int(DECEL_CANCEL_SUSTAIN_S * 1000) + 20
+    assert self.ctrl.update(make_cc(accel=-1.0), cs, frame=4) == CruiseButtons.DECEL_2ND
+
+  def test_cancels_directly_when_a_full_step_would_cross_the_cc_floor(self):
+    # 21 mph set: -5 lands under the 17.1 mph stock CC floor (SCCM crash guard)
+    cs = make_cs(v_ego=10.0, cc_set_kph=21 * CV.MPH_TO_KPH, ceiling_kph=60.0, speed_units="MPH")
+    assert self._hold_past_sustain(cs) == CruiseButtons.CANCEL
+
+  def test_step_flag_resets_when_cc_drops(self):
+    cs = make_cs(cc_set_kph=108.0)
+    assert self._hold_past_sustain(cs) == CruiseButtons.DECEL_2ND
+    # CC drops (DI STANDBY) mid-episode, then comes back much later
+    self.ctrl.update(make_cc(accel=-1.0), make_cs(cc_set_kph=108.0, di_state="STANDBY"), frame=2)
+    self.t_ms += 10000
+    assert self._hold_past_sustain(cs) == CruiseButtons.DECEL_2ND
 
   def test_brief_decel_dip_does_not_cancel(self):
     cs = make_cs(cc_set_kph=108.0)
@@ -409,6 +454,10 @@ class TestBrakeHandoffChime:
     self.ctrl.update(make_cc(accel=-1.0), cs, frame=0)  # arm, no cancel yet
     assert self.ctrl.brake_handoff_edge is False
     self.t_ms += int(DECEL_CANCEL_SUSTAIN_S * 1000) + 20
+    # the 5 mph step first: not a hand-off yet
+    assert self.ctrl.update(make_cc(accel=-1.0), cs, frame=1) == CruiseButtons.DECEL_2ND
+    assert self.ctrl.brake_handoff_edge is False
+    self.t_ms += DECEL_STEP_ESCALATE_MS + 20
     assert self.ctrl.update(make_cc(accel=-1.0), cs, frame=1) == CruiseButtons.CANCEL
     assert self.ctrl.brake_handoff_edge is True   # rising edge
     # still cancelling → no repeat edge
