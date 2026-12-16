@@ -18,7 +18,7 @@ from opendbc.car.tesla.carcontroller import CarController, DI_LOST_FRAMES
 from opendbc.car.tesla.preap import no_pedal_acc as vacc
 from opendbc.car.tesla.preap.engagement import PreAPEngagement
 from opendbc.car.tesla.preap.no_pedal_acc import (
-  NoPedalACCController, AUTO_ACTION_SPACING_MS, SECOND_DETENT_SETTLE_MS,
+  NoPedalACCController, AUTO_ACTION_SPACING_MS, DECEL_REPEAT_SPACING_MS, SECOND_DETENT_SETTLE_MS,
 )
 from opendbc.car.tesla.preap.stock_cc_spoofer import (
   StockCCSpoofer, CANCEL_DELAY_FRAMES, CANCEL_SETTLE_FRAMES, CC_ENGAGE_TIMEOUT_FRAMES,
@@ -251,3 +251,29 @@ class TestControllerPacing:
     assert ctrl.update(acc_cc(+0.3), acc_cs(v_mph=39, set_mph=39, ceil_mph=45), frame=0) == CruiseButtons.RES_ACCEL
     ctrl = NoPedalACCController()
     assert ctrl.update(acc_cc(-0.5), acc_cs(v_mph=40, set_mph=41, ceil_mph=45), frame=0) == CruiseButtons.DECEL_SET
+
+
+class TestDecelCadence(TestControllerPacing):
+  """Drives 00000156/157: with the set 1 mph or more above the planner's target,
+  the press was held by the 600 ms spacing 63-71% of the time."""
+
+  def test_repeated_down_presses_go_at_the_faster_cadence(self):
+    ctrl = NoPedalACCController()
+    assert ctrl.update(acc_cc(-0.5), acc_cs(v_mph=40, set_mph=41, ceil_mph=45), frame=0) == CruiseButtons.DECEL_SET
+    cs = acc_cs(v_mph=40, set_mph=40, ceil_mph=45)
+    assert self.step(ctrl, acc_cc(-0.5), cs, DECEL_REPEAT_SPACING_MS - 10) is None
+    assert self.step(ctrl, acc_cc(-0.5), cs, 10) == CruiseButtons.DECEL_SET
+
+  def test_reversal_still_waits_the_full_spacing(self):
+    ctrl = NoPedalACCController()
+    assert ctrl.update(acc_cc(-0.5), acc_cs(v_mph=40, set_mph=41, ceil_mph=45), frame=0) == CruiseButtons.DECEL_SET
+    cs = acc_cs(v_mph=40, set_mph=40, ceil_mph=45)
+    assert self.step(ctrl, acc_cc(+0.3), cs, DECEL_REPEAT_SPACING_MS) is None
+    assert self.step(ctrl, acc_cc(+0.3), cs, AUTO_ACTION_SPACING_MS - DECEL_REPEAT_SPACING_MS) == CruiseButtons.RES_ACCEL
+
+  def test_up_presses_keep_the_full_spacing(self):
+    ctrl = NoPedalACCController()
+    assert ctrl.update(acc_cc(+0.3), acc_cs(v_mph=39, set_mph=39, ceil_mph=45), frame=0) == CruiseButtons.RES_ACCEL
+    cs = acc_cs(v_mph=39, set_mph=40, ceil_mph=45)
+    assert self.step(ctrl, acc_cc(+0.6), cs, DECEL_REPEAT_SPACING_MS) is None
+    assert self.step(ctrl, acc_cc(+0.6), cs, AUTO_ACTION_SPACING_MS - DECEL_REPEAT_SPACING_MS) == CruiseButtons.RES_ACCEL

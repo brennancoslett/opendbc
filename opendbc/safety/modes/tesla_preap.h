@@ -105,13 +105,15 @@ void can_set_checksum(CANPacket_t *packet);
 // renorm FSM uses CANCEL/SET_ACCEL/DECEL_SET exclusively, see stock_cc_spoofer.py)
 // so they're hard-blocked unless PREAP_FLAG_NO_PEDAL_ACC is set. All four speed-
 // adjust values are additionally rate-limited while no-pedal ACC is active, as a
-// panda-side floor under the python spacing gate (no_pedal_acc.py
-// AUTO_ACTION_SPACING_MS=600ms, the sender's minimum) -- set below it so python's
-// own spacing is what normally binds and this only catches a runaway/bugged
-// caller. Kept below python's value rather than equal to it, so clock jitter
-// between the two can't cause panda to block a send python thought was already
-// spaced out. CANCEL and MAIN are exempt: a cancel must never be delayed.
-#define PREAP_SPEED_BUTTON_TX_MIN_INTERVAL_US 300000U  // 300ms
+// panda-side floor under the python spacing (stock_cc_spoofer.py
+// SPEED_PRESS_MIN_FRAMES = 300 ms, the minimum between any two speed presses it
+// sends) -- set below it so python's own spacing is what normally binds and
+// this only catches a runaway/bugged caller. It must stay below python's value,
+// not equal to it: at an equal 300 ms, presses python had spaced at 300 ms
+// arrived 299.x ms apart by the panda's clock and were rejected (drive
+// 00000157--7eb3c628fd). CANCEL and MAIN are exempt: a cancel must never be
+// delayed.
+#define PREAP_SPEED_BUTTON_TX_MIN_INTERVAL_US 200000U  // 200ms
 
 
 // Host→panda donor config. 0x560 never goes on the car; tesla_preap_tx_hook

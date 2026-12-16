@@ -97,6 +97,17 @@ HUMAN_ACTION_HOLDOFF_MS = 500
 # NoPedalACC.tlm cadence if 600 ms still feels jumpy.
 AUTO_ACTION_SPACING_MS = 600
 
+# Down-presses that follow a down-press may come this soon instead. The 600 ms
+# above is about UP surges; it also capped how fast the set speed could follow
+# the planner down, at 1 mph per 0.6 s. Drives 00000156 and 00000157: whenever
+# the set speed sat 1 mph or more off the planner's target, the press was being
+# held back by this spacing gate 63-71% of the time, and mostly with the set
+# above the target -- the car slowing late. A repeated DN is a single direction
+# of travel, not a dither, so it may go at the stalk-spoof floor
+# (stock_cc_spoofer.SPEED_PRESS_MIN_FRAMES). A reversal still waits the full
+# spacing.
+DECEL_REPEAT_SPACING_MS = 300
+
 # Below this requested accel, stepped set-speed nudges can't track the
 # request in time: cc_set_kph gets dragged down by each auto-press, which
 # closes calc_button()'s offset_kph gap before it ever crosses the CANCEL
@@ -210,6 +221,7 @@ class NoPedalACCController:
 
   def __init__(self):
     self.last_auto_action_ms = 0
+    self.last_auto_button = None
     self.last_floor_climb_ms = 0
     self.last_second_detent_ms = -100000
     self.last_logged_button = None
@@ -242,6 +254,7 @@ class NoPedalACCController:
     self._log_telemetry(button, CC, CS, frame)
     if button is not None:
       self.last_auto_action_ms = _current_time_millis()
+      self.last_auto_button = button
       if button in (CruiseButtons.RES_ACCEL_2ND, CruiseButtons.DECEL_2ND):
         self.last_second_detent_ms = self.last_auto_action_ms
     return button
@@ -326,7 +339,10 @@ class NoPedalACCController:
     if now - last_human_ms < HUMAN_ACTION_HOLDOFF_MS:
       self._reason = "human_holdoff"
       return None
-    if now - self.last_auto_action_ms < AUTO_ACTION_SPACING_MS:
+    since_auto_ms = now - self.last_auto_action_ms
+    decel_repeat_only = since_auto_ms < AUTO_ACTION_SPACING_MS
+    if since_auto_ms < DECEL_REPEAT_SPACING_MS or \
+        (decel_repeat_only and not CruiseButtons.is_decel(self.last_auto_button)):
       self._reason = "auto_spacing"
       return None
     if now - self.last_second_detent_ms < SECOND_DETENT_SETTLE_MS:
@@ -419,6 +435,11 @@ class NoPedalACCController:
       v_ego=CS.out.vEgo,
       is_mph=CS.speed_units == "MPH",
     )
+    # Inside the full spacing only another down-press may go (see
+    # DECEL_REPEAT_SPACING_MS).
+    if decel_repeat_only and not CruiseButtons.is_decel(button):
+      self._reason = "auto_spacing"
+      return None
     # Only a press the floor actually produced restarts its interval; a press
     # the projection would have made on its own is governed by normal spacing.
     if floor_applied and CruiseButtons.is_accel(button):

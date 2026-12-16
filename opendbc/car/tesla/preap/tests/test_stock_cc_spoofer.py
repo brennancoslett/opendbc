@@ -13,7 +13,8 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from opendbc.car.tesla.preap.stock_cc_spoofer import (
-    StockCCSpoofer, CC_ENGAGE_TIMEOUT_FRAMES, CANCEL_DELAY_FRAMES,
+    StockCCSpoofer, CC_ENGAGE_TIMEOUT_FRAMES, CANCEL_DELAY_FRAMES, CANCEL_WATCH_FRAMES,
+    SPEED_PRESS_MIN_FRAMES,
 )
 from opendbc.car.tesla.values import CruiseButtons
 
@@ -22,13 +23,17 @@ CAN_BUS = 2  # AP party bus, doesn't matter for these tests
 
 
 def make_cs(*, di_cruise_state="OFF", cancel_needed=False, engage_needed=False,
-            msg_stw_present=True):
+            msg_stw_present=True, v_set_kph=40.0):
+  # v_set_kph: the DI's stored set speed. Non-zero by default -- a stalk pull
+  # can resume it, so a cancel goes out without waiting to see the DI engage.
   msg = {"MC_STW_ACTN_RQ": 3} if msg_stw_present else None
   return SimpleNamespace(
     preap_cc_cancel_needed=cancel_needed,
     preap_cc_engage_needed=engage_needed,
     di_cruise_state=di_cruise_state,
     msg_stw_actn_req=msg,
+    v_cruise_actual_kph=v_set_kph,
+    out=SimpleNamespace(vEgo=v_set_kph / 3.6),  # at the set speed: not a stale resume
   )
 
 
@@ -331,3 +336,105 @@ class TestStaleResumeRenorm:
     s.update(cs, frame=1, tesla_can=can, can_bus_party=CAN_BUS)
     assert s.cc_engage_phase == 0
     assert s.cancel_pending
+
+
+# ---- Cancel watch: nothing stored for a pull to resume ----
+
+def _sent_buttons(can):
+  return [c.args[0] for c in can.create_action_request.call_args_list]
+
+
+class TestCancelWatch:
+  """Drive 00000157--7eb3c628fd 87.7 s / 97.2 s: with no stored set speed the
+  first-pull CANCEL went out to a STANDBY DI and the SET after it never took."""
+
+  def test_no_cancel_sent_to_standby_di_with_no_stored_set(self):
+    s = StockCCSpoofer()
+    can = make_can()
+    cs = make_cs(cancel_needed=True, di_cruise_state="STANDBY", v_set_kph=0.0)
+    tick_until(s, cs, can, CAN_BUS, start_frame=0, n_frames=CANCEL_WATCH_FRAMES + 20)
+    assert CruiseButtons.CANCEL not in _sent_buttons(can)
+    assert s.cancel_pending is False
+    assert s.cancel_watch_until == -1
+
+  def test_cancel_sent_if_di_engages_during_watch(self):
+    s = StockCCSpoofer()
+    can = make_can()
+    cs = make_cs(cancel_needed=True, di_cruise_state="STANDBY", v_set_kph=0.0)
+    tick_until(s, cs, can, CAN_BUS, start_frame=0, n_frames=20)
+    assert CruiseButtons.CANCEL not in _sent_buttons(can)
+    cs.di_cruise_state = "ENABLED"
+    cs.v_cruise_actual_kph = 32.0
+    hist = tick_until(s, cs, can, CAN_BUS, start_frame=20, n_frames=10)
+    # On the very next TX slot, with no pedal-handoff delay
+    assert any(sends for f, sends in hist if f == 20)
+    assert _sent_buttons(can) == [CruiseButtons.CANCEL]
+
+  def test_override_counts_as_engaged(self):
+    s = StockCCSpoofer()
+    can = make_can()
+    cs = make_cs(cancel_needed=True, di_cruise_state="STANDBY", v_set_kph=0.0)
+    s.update(cs, frame=1, tesla_can=can, can_bus_party=CAN_BUS)
+    cs.di_cruise_state = "OVERRIDE"
+    tick_until(s, cs, can, CAN_BUS, start_frame=2, n_frames=20)
+    assert _sent_buttons(can) == [CruiseButtons.CANCEL]
+
+  def test_engagement_after_the_watch_is_not_cancelled(self):
+    s = StockCCSpoofer()
+    can = make_can()
+    cs = make_cs(cancel_needed=True, di_cruise_state="STANDBY", v_set_kph=0.0)
+    tick_until(s, cs, can, CAN_BUS, start_frame=0, n_frames=CANCEL_WATCH_FRAMES + 5)
+    cs.di_cruise_state = "ENABLED"
+    tick_until(s, cs, can, CAN_BUS, start_frame=CANCEL_WATCH_FRAMES + 5, n_frames=30)
+    assert CruiseButtons.CANCEL not in _sent_buttons(can)
+
+  def test_second_pull_engage_clears_the_watch(self):
+    """Pull 1 arms the watch, pull 2 asks for stock CC: the SET it sends must
+    not be cancelled when the DI comes up."""
+    s = StockCCSpoofer()
+    can = make_can()
+    cs = make_cs(cancel_needed=True, di_cruise_state="STANDBY", v_set_kph=0.0)
+    cs.out = SimpleNamespace(vEgo=40.0 / 3.6)
+    tick_until(s, cs, can, CAN_BUS, start_frame=0, n_frames=20)
+    cs.preap_cc_engage_needed = True
+    tick_until(s, cs, can, CAN_BUS, start_frame=20, n_frames=11)
+    assert _sent_buttons(can) == [CruiseButtons.SET_ACCEL]
+    cs.di_cruise_state = "ENABLED"
+    cs.v_cruise_actual_kph = 40.0
+    tick_until(s, cs, can, CAN_BUS, start_frame=31, n_frames=40)
+    assert CruiseButtons.CANCEL not in _sent_buttons(can)
+
+  def test_stored_set_still_cancels_immediately(self):
+    """A pull resumes a stored set before DI_state can show it: cancel blind."""
+    s = StockCCSpoofer()
+    can = make_can()
+    cs = make_cs(cancel_needed=True, di_cruise_state="STANDBY", v_set_kph=40.0)
+    tick_until(s, cs, can, CAN_BUS, start_frame=0, n_frames=CANCEL_DELAY_FRAMES + 11)
+    assert _sent_buttons(can) == [CruiseButtons.CANCEL]
+
+
+# ---- Speed-press spacing ----
+
+class TestSpeedPressSpacing:
+  def test_requested_press_held_until_spaced_then_sent(self):
+    s = StockCCSpoofer()
+    can = make_can()
+    cs = make_cs(di_cruise_state="ENABLED")
+    s.request_button(CruiseButtons.DECEL_SET)
+    s.update(cs, frame=100, tesla_can=can, can_bus_party=CAN_BUS)
+    s.request_button(CruiseButtons.DECEL_SET)
+    hist = tick_until(s, cs, can, CAN_BUS, start_frame=101, n_frames=SPEED_PRESS_MIN_FRAMES + 10)
+    sent_frames = [f for f, sends in hist if sends]
+    # Held, not dropped: sent on the first slot SPEED_PRESS_MIN_FRAMES later
+    assert sent_frames == [100 + SPEED_PRESS_MIN_FRAMES]
+    assert _sent_buttons(can) == [CruiseButtons.DECEL_SET] * 2
+
+  def test_cancel_is_never_spaced(self):
+    s = StockCCSpoofer()
+    can = make_can()
+    cs = make_cs(di_cruise_state="ENABLED")
+    s.request_button(CruiseButtons.DECEL_SET)
+    s.update(cs, frame=100, tesla_can=can, can_bus_party=CAN_BUS)
+    cs.preap_cc_cancel_needed = True
+    tick_until(s, cs, can, CAN_BUS, start_frame=101, n_frames=CANCEL_DELAY_FRAMES + 10)
+    assert _sent_buttons(can) == [CruiseButtons.DECEL_SET, CruiseButtons.CANCEL]

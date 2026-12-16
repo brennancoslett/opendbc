@@ -45,12 +45,31 @@ CC_ENGAGE_TIMEOUT_FRAMES = 150  # 1.5 s at 100 Hz
 # cancel then landed -- lateral on, stock CC off, openpilot showing long active.
 CANCEL_SETTLE_FRAMES = 30  # 300 ms
 
-# Spacing between SET_ACCEL / DECEL_SET retries. The panda rate-limits speed
-# buttons to one per 300 ms in no-pedal ACC mode (PREAP_SPEED_BUTTON_TX_MIN_
-# INTERVAL_US), so faster retries were silently dropped -- and a retry sent
-# before DI_state can reflect the previous press reads a pre-press state, so it
-# double-presses (+1 mph) when both land.
+# Spacing between SET_ACCEL / DECEL_SET retries. A retry sent before DI_state
+# can reflect the previous press reads a pre-press state, so it double-presses
+# (+1 mph) when both land.
 ENGAGE_RETRY_FRAMES = 30  # 300 ms
+
+# Minimum spacing between any two speed presses this module sends, whichever
+# path sends them (engage retry, renorm DN, no-pedal ACC modulation). The panda
+# backstop (PREAP_SPEED_BUTTON_TX_MIN_INTERVAL_US, 200 ms) must stay below this:
+# drive 00000157--7eb3c628fd had it equal, at 300 ms, and the panda rejected
+# retries that arrived 299.x ms after the previous press (88.29 s, 98.29 s), and
+# a renorm DN sent 200 ms after the engage press (136.49 s).
+SPEED_PRESS_MIN_FRAMES = 30  # 300 ms
+
+# A CANCEL asked for while the DI is STANDBY/OFF with no stored set speed has
+# nothing to cancel: the stalk pull is a RESUME, and with no set speed stored
+# it does not engage the DI. Drive 00000157--7eb3c628fd (87.7 s, 97.2 s) and
+# 00000156--3d23a3e6e5 (38.6 s), each the first engage of the drive: the
+# first-pull "lateral only" CANCEL went out anyway, and the SET that followed
+# never engaged the DI -- 7 SET presses landed, none took. The two first engages
+# that did take (104.4 s, 39.2 s) both had a driver pull after our last CANCEL.
+# So instead of sending it blind, watch: send the CANCEL the moment the DI shows
+# engaged inside this window, otherwise drop it. A cancel that is needed is
+# never later than the DI_state frame that shows the engagement.
+CANCEL_WATCH_FRAMES = 50  # 500 ms
+_DI_ENGAGED_STATES = ("ENABLED", "OVERRIDE", "STANDSTILL", "PRE_CANCEL")
 
 # Stop retrying this long before the engage timeout, so a press that lands late
 # (CAN + DI_state latency) is seen before the engage is declared failed.
@@ -93,6 +112,12 @@ class StockCCSpoofer:
     # drops longitudinal so openpilot stops claiming a speed control that the
     # car isn't running.
     self.engage_failed = False
+    # Frame of our last speed press (any path); see SPEED_PRESS_MIN_FRAMES
+    self.last_speed_tx_frame = -1_000_000
+    # Last frame of a cancel watch, or -1 (see CANCEL_WATCH_FRAMES)
+    self.cancel_watch_until = -1
+    self._frame = 0
+    self._speed_press_held = False
 
   def request_button(self, button):
     """Queue a no-pedal ACC speed press (UP/DN 1ST/2ND) for the next TX slot.
@@ -107,6 +132,7 @@ class StockCCSpoofer:
 
   def update(self, CS, frame, tesla_can, can_bus_party):
     can_sends = []
+    self._frame = frame
     self.engage_failed = False
     di_now = getattr(CS, "di_cruise_state", "OFF")
     if di_now != "ENABLED":
@@ -127,14 +153,31 @@ class StockCCSpoofer:
       # pedal-handoff delay while still firing; after each send cancel_pending
       # clears and a still-asserted request re-arms, re-sending every ~100 ms
       # until the DI drops.
-      if not self.cancel_pending:
-        self.cancel_frame = frame
-      self.cancel_pending = True
+      if self._nothing_to_cancel(CS, di_now):
+        if not self.cancel_pending:
+          self.cancel_watch_until = frame + CANCEL_WATCH_FRAMES
+      else:
+        if not self.cancel_pending:
+          self.cancel_frame = frame
+        self.cancel_pending = True
       # Cancel beats engage: abort any in-flight ENGAGING.
       self.cc_engage_phase = _PHASE_IDLE
       CS.preap_cc_cancel_needed = False
 
+    if self.cancel_watch_until >= 0:
+      if di_now in _DI_ENGAGED_STATES:
+        # The DI engaged after all: cancel now, with no pedal-handoff delay.
+        carlog.warning("StockCC: DI %s during cancel watch -- cancelling", di_now)
+        self.cancel_watch_until = -1
+        self.cancel_pending = True
+        self.cancel_frame = frame - CANCEL_DELAY_FRAMES
+      elif frame > self.cancel_watch_until:
+        self.cancel_watch_until = -1
+
     if getattr(CS, "preap_cc_engage_needed", False) and self.cc_engage_phase == _PHASE_IDLE:
+      # The driver now wants stock CC on: a watch left by the first pull must
+      # not cancel the engagement this starts.
+      self.cancel_watch_until = -1
       self.cc_engage_phase = _PHASE_ENGAGING
       self.cc_engage_start_frame = frame
       self.last_engage_try_frame = -1_000_000
@@ -235,7 +278,10 @@ class StockCCSpoofer:
         can_sends.append(sent)
         # Stamp the FSM so the RX echo of this frame isn't read as a human press
         self._stamp_spoof(CS, speed=True)
-      self.requested_button = None
+        self.requested_button = None
+      elif not self._speed_press_held:
+        self.requested_button = None
+      # else: held only by SPEED_PRESS_MIN_FRAMES -- keep it for the next slot
 
     # A queued speed press is stale after its slot chance passes with a
     # cancel/engage in flight -- drop it rather than fire it late.
@@ -253,6 +299,11 @@ class StockCCSpoofer:
     self.prev_di_cc_engaged = di_cc_engaged
 
     return can_sends
+
+  @staticmethod
+  def _nothing_to_cancel(CS, di_now):
+    """DI disengaged with no stored set speed: a stalk pull cannot have resumed it."""
+    return di_now in ("STANDBY", "OFF") and getattr(CS, "v_cruise_actual_kph", 0.0) <= 0.0
 
   def _note_cancel_tx(self, frame):
     self.last_cancel_tx_frame = frame
@@ -279,5 +330,12 @@ class StockCCSpoofer:
     msg_stw = getattr(CS, "msg_stw_actn_req", None)
     if msg_stw is None:
       return None
+    self._speed_press_held = False
+    if button not in (CruiseButtons.CANCEL, CruiseButtons.MAIN):
+      # Speed press: hold it (the caller retries next slot) until spaced out
+      if self._frame - self.last_speed_tx_frame < SPEED_PRESS_MIN_FRAMES:
+        self._speed_press_held = True
+        return None
+      self.last_speed_tx_frame = self._frame
     counter = (int(msg_stw.get("MC_STW_ACTN_RQ", 0)) + 1) % 16
     return tesla_can.create_action_request(button, can_bus_party, counter, msg_stw)
