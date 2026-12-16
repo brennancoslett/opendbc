@@ -26,6 +26,7 @@ DEFAULT_CONFIG = {
   'map_speed_pull_count': 4,
   'use_pedal': False,
   'no_pedal_acc': False,
+  'auto_resume': False,
   'pedal_calibrated': False,
   'accel_profile': 'Chill',
   'pedal_can_zero': False,
@@ -227,6 +228,17 @@ class NAPConf:
   @no_pedal_acc.setter
   def no_pedal_acc(self, value):
     self._put_param_bool(NAPParamKeys.NO_PEDAL_ACC, 'no_pedal_acc', value)
+
+  @property
+  def auto_resume(self):
+    """Pedal mode: give longitudinal back when the brake is released at a stop.
+
+    Read live (carstate polls it about once a second), so no reboot."""
+    return self._get_param_bool(NAPParamKeys.AUTO_RESUME, 'auto_resume')
+
+  @auto_resume.setter
+  def auto_resume(self, value):
+    self._put_param_bool(NAPParamKeys.AUTO_RESUME, 'auto_resume', value)
 
   @property
   def radar_enabled(self):

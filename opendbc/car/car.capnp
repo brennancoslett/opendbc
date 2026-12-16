@@ -229,6 +229,7 @@ struct CarState {
   mapSpeedLimitHeld @83 :Bool;  # NAP: the readout is carrying a value the MCU has stopped reporting
   mapSpeedLimitRaw @84 :Float32;  # NAP: unfiltered UI_mppSpeedLimit (m/s), placeholder included, for diagnosing a wrong sign
   noPedalAccBrakeHandoff @85 :Bool;  # NAP: no-pedal ACC CANCELed for a braking decision -- driver must brake
+  regenPowerLimit @86 :Float32;  # NAP: measured regen power cap (kW), 0 until a full lift-off has been seen
 
   # cruise state
   cruiseState @10 :CruiseState;

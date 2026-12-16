@@ -8,6 +8,8 @@ ButtonType = structs.CarState.ButtonEvent.Type
 # Echo filter windows: suppress auto-cancel echoes from spoofed stalk messages
 CANCEL_ECHO_WINDOW_MS = 600
 SPOOF_ECHO_WINDOW_MS = 300
+# Auto resume: the brake has to come off with the car stopped, not rolling.
+AUTO_RESUME_MAX_SPEED = 0.5  # m/s
 
 
 class PreAPEngagement:
@@ -47,6 +49,8 @@ class PreAPEngagement:
     self.pending_cancel_at_ms = 0
 
     self.preap_brake_pressed_prev = False
+    # Set when the brake took longitudinal away and auto resume may give it back.
+    self.auto_resume_armed = False
     self.last_stalk_non_cancel_ms = -10000
     self.prev_steering_disengage = False
 
@@ -97,6 +101,7 @@ class PreAPEngagement:
   def handle_steering_disengage(self, steering_disengage):
     """Reset engagement on steering disengage rising edge."""
     if steering_disengage and not self.prev_steering_disengage:
+      self.auto_resume_armed = False
       was_long_active = self.enableLongControl
       self.cruiseEnabled = False
       self.enableLongControl = False
@@ -115,7 +120,7 @@ class PreAPEngagement:
   def process_buttons(self, cruise_buttons, prev_cruise_buttons, curr_time_ms,
                       v_ego, speed_units, use_pedal, pedal_long_allowed,
                       long_control_allowed, real_brake_pressed, di_cruise_state="OFF",
-                      map_speed_target_kph=0.0, no_pedal_acc=False):
+                      map_speed_target_kph=0.0, no_pedal_acc=False, auto_resume=False):
     button_events = []
     # No-pedal ACC and pedal long both own a software set-speed target
     # (pedal_speed_kph). No-pedal ACC uses it as the set-speed ceiling.
@@ -131,6 +136,8 @@ class PreAPEngagement:
 
     # MAIN button: rising edge only
     if cruise_buttons == CruiseButtons.MAIN and prev_cruise_buttons != CruiseButtons.MAIN:
+      # The driver has taken engagement into their own hands.
+      self.auto_resume_armed = False
       carlog.debug("STALK MAIN | cruiseEnabled=%s enableLong=%s pending=%s pedal=%s doublePull=%s",
                    self.cruiseEnabled, self.enableLongControl, self.pending_enable,
                    use_pedal, self.enableDoublePull)
@@ -173,9 +180,42 @@ class PreAPEngagement:
       if real_brake_pressed and self.cruiseEnabled and self.enableLongControl:
         carlog.debug("BRAKE held — dropping longitudinal")
         self._drop_longitudinal_keep_lateral()
+        # Pedal mode only: NAP owns the throttle there, so giving longitudinal
+        # back is a flag flip. Without a pedal it would take a stalk spoof on a
+        # DI that has just cancelled itself.
+        self.auto_resume_armed = auto_resume and pedal_long_allowed
+    self._update_auto_resume(auto_resume, real_brake_pressed, v_ego, long_control_allowed)
     self.preap_brake_pressed_prev = real_brake_pressed
 
     return button_events
+
+  def _update_auto_resume(self, auto_resume, real_brake_pressed, v_ego, long_control_allowed):
+    """Give longitudinal back when the brake comes off at a stop.
+
+    Armed only by the brake taking longitudinal away; lateral has to have stayed
+    on the whole time, and anything else the driver does with engagement (a
+    stalk pull, a steering disengage, a cancel) disarms it. Released while still
+    rolling, it disarms instead: the driver braked to slow down, not to stop,
+    and gets the ordinary lateral-only behaviour. Resumes at the speed that was
+    set, the one _clear_target_speed remembered when the brake took over.
+    """
+    if not self.auto_resume_armed:
+      return
+    if not auto_resume or not self.cruiseEnabled or self.enableLongControl:
+      self.auto_resume_armed = False
+      return
+    if real_brake_pressed:
+      return
+    self.auto_resume_armed = False
+    if v_ego > AUTO_RESUME_MAX_SPEED or not long_control_allowed or self.last_set_speed_kph <= 0.0:
+      return
+    carlog.debug("BRAKE released at a stop — resuming %.1f kph", self.last_set_speed_kph)
+    self.enableLongControl = True
+    self.enableJustCC = False
+    self.pending_enable = False
+    self._clear_pedal_unavailable()
+    self.pedal_speed_kph = self.last_set_speed_kph
+    self.longCtrlEvent = "pccEnabled"
 
   def check_can_engage(self, door_open, gear_shifter, seatbelt_unlatched):
     """Check engagement prerequisites. Resets state if blocked."""

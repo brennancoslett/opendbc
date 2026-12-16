@@ -196,11 +196,17 @@ def update_preap(cs, can_parsers):
   pedal_long_allowed = use_pedal and pedal_transform_valid
   long_control_allowed = (not use_pedal) or pedal_transform_valid
 
+  # Polled, not read per frame: the setting applies live, a second late at most.
+  if curr_time_ms - getattr(cs, "auto_resume_read_ms", -10000) >= 1000:
+    cs.auto_resume_read_ms = curr_time_ms
+    cs.auto_resume = bool(nap_conf.auto_resume)
+
   button_events = cs.engagement.process_buttons(
     cs.cruise_buttons, cs.prev_cruise_buttons, curr_time_ms,
     ret.vEgo, cs.speed_units, use_pedal, pedal_long_allowed,
     long_control_allowed, cs.real_brake_pressed, cs.di_cruise_state,
-    map_speed_target_kph, no_pedal_acc=no_pedal_acc)
+    map_speed_target_kph, no_pedal_acc=no_pedal_acc,
+    auto_resume=getattr(cs, "auto_resume", False))
   # Suppress brakePressed so generic brake-disengage path doesn't kill lateral
   ret.brakePressed = False
   ret.buttonEvents = button_events
@@ -275,6 +281,9 @@ def update_preap(cs, can_parsers):
   ret.teslaCCEngaged = cs.pccEvent == "teslaCCEngaged"
   ret.teslaCCDisengaged = cs.pccEvent == "teslaCCDisengaged"
   ret.noPedalAccBrakeHandoff = cs.pccEvent == "noPedalAccBrakeHandoff"
+  di_torque1 = cp_pt.vl["DI_torque1"]
+  ret.regenPowerLimit = cs.regen_cap.update(curr_time_ms, di_torque1["DI_pedalPos"],
+                                            di_torque1["DI_torqueMotor"], di_torque1["DI_motorRPM"])
   ret.teslaCCNotArmed = (
     not nap_conf.use_pedal
     and cs.cruiseEnabled

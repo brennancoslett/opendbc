@@ -14,6 +14,9 @@ class NAPParamKeys:
   PEDAL_ENABLED = "NAPPedalEnabled"
   NO_PEDAL_ACC = "NAPNoPedalACCEnabled"
   FOLLOW_DISTANCE = "NAPFollowDistance"
+  AUTO_RESUME = "NAPAutoResume"
+  # Not NAP-prefixed: the name sunnypilot uses for it. Read by the planner.
+  DYNAMIC_EXPERIMENTAL = "DynamicExperimentalControl"
   # Pedal Hardware
   PEDAL_PROFILE = "NAPPedalProfile"
   PEDAL_CAN_BUS = "NAPPedalCanBus"
@@ -53,6 +56,8 @@ DEFAULTS = {
   NAPParamKeys.PEDAL_ENABLED: False,
   NAPParamKeys.NO_PEDAL_ACC: False,
   NAPParamKeys.FOLLOW_DISTANCE: 1,
+  NAPParamKeys.AUTO_RESUME: False,
+  NAPParamKeys.DYNAMIC_EXPERIMENTAL: True,
   NAPParamKeys.PEDAL_PROFILE: 4,
   NAPParamKeys.PEDAL_CAN_BUS: 2,
   NAPParamKeys.PEDAL_CALIB_DONE: False,
