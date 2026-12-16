@@ -145,17 +145,6 @@ def update_preap(cs, can_parsers):
                    pedal_pos, ret.gasPressed, no_pedal_acc)
     cs.prev_di_cruise_state = cs.di_cruise_state
 
-  if cs.enableLongControl and (use_pedal or no_pedal_acc):
-    # Software-owned set speed: pedal target, or the no-pedal ACC ceiling.
-    # card.py's Pre-AP software-cruise path reads this back as vCruise.
-    ret.cruiseState.speed = cs.pedal_speed_kph * CV.KPH_TO_MS
-  # Bits 48-55 are the stock-CC set speed, so this no longer has to borrow the
-  # cluster speed as a stand-in for it.
-  elif speed_units == "KPH":
-    ret.cruiseState.speed = max(di_cruise_set * CV.KPH_TO_MS, 1e-3)
-  elif speed_units == "MPH":
-    ret.cruiseState.speed = max(di_cruise_set * CV.MPH_TO_MS, 1e-3)
-
   ret.cruiseState.standstill = False
   ret.standstill = cruise_state == "STANDSTILL"
   ret.accFaulted = cruise_state == "FAULT"
@@ -230,6 +219,22 @@ def update_preap(cs, can_parsers):
   cs.enableJustCC = cs.engagement.enableJustCC
   cs.pedal_speed_kph = cs.engagement.pedal_speed_kph
   cs.longCtrlEvent = cs.engagement.longCtrlEvent
+
+  # Set speed, from this frame's engagement state. It used to be read before
+  # process_buttons, so a stalk pull's new target reached cruiseState.speed a
+  # frame late -- and the map-speed alert, built from the frame that raises it,
+  # read the old value: "Max Set to 28 mph" with the max at 45 (drive
+  # 00000158--229efd30fd 37.79 s), "31" with it at 40 (00000157 163.7 s).
+  if cs.enableLongControl and (use_pedal or no_pedal_acc):
+    # Software-owned set speed: pedal target, or the no-pedal ACC ceiling.
+    # card.py's Pre-AP software-cruise path reads this back as vCruise.
+    ret.cruiseState.speed = cs.pedal_speed_kph * CV.KPH_TO_MS
+  # Bits 48-55 are the stock-CC set speed, so this no longer has to borrow the
+  # cluster speed as a stand-in for it.
+  elif speed_units == "KPH":
+    ret.cruiseState.speed = max(di_cruise_set * CV.KPH_TO_MS, 1e-3)
+  elif speed_units == "MPH":
+    ret.cruiseState.speed = max(di_cruise_set * CV.MPH_TO_MS, 1e-3)
 
   # cruiseState.speed is the control target and follows every step of the stalk
   # FSM immediately. What the driver reads must not: one burst walks through
