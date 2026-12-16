@@ -30,8 +30,31 @@ _PHASE_RENORM = 2
 CANCEL_DELAY_FRAMES = 10  # 100 ms at 100 Hz
 
 # Max time to keep retrying SET_ACCEL before giving up. The DI may stay in
-# STANDBY (e.g. below min cruise speed) and never accept the engage.
-CC_ENGAGE_TIMEOUT_FRAMES = 50  # 500 ms at 100 Hz
+# STANDBY (e.g. below min cruise speed) and never accept the engage. Long
+# enough to cover waiting out our own CANCEL (CANCEL_SETTLE_FRAMES) plus a few
+# retries at ENGAGE_RETRY_FRAMES.
+CC_ENGAGE_TIMEOUT_FRAMES = 150  # 1.5 s at 100 Hz
+
+# How long an ENABLED reading is untrustworthy after we TX a CANCEL. Measured on
+# drive 00000156--3d23a3e6e5: a CANCEL shows up in DI_state 105-107 ms after it
+# is sent, and DI_state itself only arrives at 10 Hz, so a reading can be up to
+# ~210 ms stale. Until the DI has been seen to leave ENABLED (or this has
+# passed), ENABLED just means the cancel hasn't landed yet. Trusting it is what
+# broke quick double-pulls on that drive (518.9 s, 524.0 s): the second pull's
+# engage saw the stale ENABLED, called the engage done, and the first pull's
+# cancel then landed -- lateral on, stock CC off, openpilot showing long active.
+CANCEL_SETTLE_FRAMES = 30  # 300 ms
+
+# Spacing between SET_ACCEL / DECEL_SET retries. The panda rate-limits speed
+# buttons to one per 300 ms in no-pedal ACC mode (PREAP_SPEED_BUTTON_TX_MIN_
+# INTERVAL_US), so faster retries were silently dropped -- and a retry sent
+# before DI_state can reflect the previous press reads a pre-press state, so it
+# double-presses (+1 mph) when both land.
+ENGAGE_RETRY_FRAMES = 30  # 300 ms
+
+# Stop retrying this long before the engage timeout, so a press that lands late
+# (CAN + DI_state latency) is seen before the engage is declared failed.
+ENGAGE_LAST_TRY_MARGIN_FRAMES = CANCEL_SETTLE_FRAMES
 
 # Stale-resume normalization. The physical stalk pull is a RESUME gesture on
 # the pre-AP DI: it re-enables the CC at the STORED set speed before any spoof
@@ -44,7 +67,7 @@ CC_ENGAGE_TIMEOUT_FRAMES = 50  # 500 ms at 100 Hz
 # ignored the overall timeout fires and the CC stays off.
 STALE_SET_TOLERANCE_KPH = 8.1   # one full stalk step (5 mph); a fresh engage lands within a half step
 RENORM_MAX_ROUNDS = 2
-CC_RENORM_TIMEOUT_FRAMES = 150  # 1.5 s overall once renormalization starts
+CC_RENORM_TIMEOUT_FRAMES = 250  # 2.5 s overall once renormalization starts (engage itself can take 1.5 s)
 
 
 class StockCCSpoofer:
@@ -61,6 +84,15 @@ class StockCCSpoofer:
     self.renorm_seen_standby = False
     # No-pedal ACC speed-press request; one-shot, consumed at the next TX slot
     self.requested_button = None
+    # Our most recent CANCEL, and whether the DI has been seen out of ENABLED
+    # since -- together they say whether an ENABLED reading can be believed.
+    self.last_cancel_tx_frame = -1_000_000
+    self.cancel_seen_landed = True
+    self.last_engage_try_frame = -1_000_000
+    # One-shot: an engage gave up with the DI not ENABLED. The carcontroller
+    # drops longitudinal so openpilot stops claiming a speed control that the
+    # car isn't running.
+    self.engage_failed = False
 
   def request_button(self, button):
     """Queue a no-pedal ACC speed press (UP/DN 1ST/2ND) for the next TX slot.
@@ -75,6 +107,12 @@ class StockCCSpoofer:
 
   def update(self, CS, frame, tesla_can, can_bus_party):
     can_sends = []
+    self.engage_failed = False
+    di_now = getattr(CS, "di_cruise_state", "OFF")
+    if di_now != "ENABLED":
+      self.cancel_seen_landed = True
+    cancel_in_flight = (not self.cancel_seen_landed
+                        and (frame - self.last_cancel_tx_frame) < CANCEL_SETTLE_FRAMES)
 
     # --- Bridge engagement-FSM intent to internal state ---
     if getattr(CS, "preap_cc_cancel_needed", False):
@@ -99,6 +137,7 @@ class StockCCSpoofer:
     if getattr(CS, "preap_cc_engage_needed", False) and self.cc_engage_phase == _PHASE_IDLE:
       self.cc_engage_phase = _PHASE_ENGAGING
       self.cc_engage_start_frame = frame
+      self.last_engage_try_frame = -1_000_000
       self.renorm_rounds = 0
       carlog.debug("StockCC: ENGAGING (di=%s)", getattr(CS, "di_cruise_state", "OFF"))
       CS.preap_cc_engage_needed = False
@@ -111,13 +150,18 @@ class StockCCSpoofer:
       if sent is not None:
         can_sends.append(sent)
         self.cancel_pending = False
+        self._note_cancel_tx(frame)
     elif self.cc_engage_phase == _PHASE_ENGAGING and frame % 10 == 0:
-      di_state = getattr(CS, "di_cruise_state", "OFF")
-      timed_out = (frame - self.cc_engage_start_frame) >= timeout_limit
+      di_state = di_now
+      elapsed = frame - self.cc_engage_start_frame
+      timed_out = elapsed >= timeout_limit
       if timed_out:
-        carlog.warning("StockCC: engage timeout after %d frames",
-                       frame - self.cc_engage_start_frame)
+        carlog.warning("StockCC: engage timeout after %d frames (di=%s)", elapsed, di_state)
         self.cc_engage_phase = _PHASE_IDLE
+        self.engage_failed = di_state != "ENABLED"
+      elif cancel_in_flight:
+        # Our CANCEL hasn't shown up in DI_state yet: ENABLED here is stale.
+        pass
       elif di_state == "ENABLED":
         if self._set_speed_stale(CS):
           if self.renorm_rounds >= RENORM_MAX_ROUNDS:
@@ -133,21 +177,35 @@ class StockCCSpoofer:
             if sent is not None:
               can_sends.append(sent)
               self._stamp_spoof(CS)
+              self._note_cancel_tx(frame)
               self.renorm_seen_standby = False
               self.cc_engage_phase = _PHASE_RENORM
         else:
           carlog.debug("StockCC: ENABLED — exiting ENGAGING")
           self.cc_engage_phase = _PHASE_IDLE
-      else:
+      elif (frame - self.last_engage_try_frame >= ENGAGE_RETRY_FRAMES
+            and elapsed < timeout_limit - ENGAGE_LAST_TRY_MARGIN_FRAMES):
         sent = self._send(CS, tesla_can, can_bus_party, CruiseButtons.SET_ACCEL)
         if sent is not None:
           can_sends.append(sent)
+          self.last_engage_try_frame = frame
     elif self.cc_engage_phase == _PHASE_RENORM and frame % 10 == 0:
       di_state = getattr(CS, "di_cruise_state", "OFF")
       if (frame - self.cc_engage_start_frame) >= timeout_limit:
-        carlog.warning("StockCC: renorm timeout after %d frames",
-                       frame - self.cc_engage_start_frame)
+        carlog.warning("StockCC: renorm timeout after %d frames (di=%s)",
+                       frame - self.cc_engage_start_frame, di_state)
         self.cc_engage_phase = _PHASE_IDLE
+        self.engage_failed = di_state != "ENABLED"
+      elif not self.renorm_seen_standby and di_state == "ENABLED" and \
+          frame - self.last_cancel_tx_frame >= CANCEL_SETTLE_FRAMES + ENGAGE_RETRY_FRAMES:
+        # The cancel never showed: most often the driver's next pull of the
+        # same burst resumed the DI inside one DI_state period (269.4 s on
+        # 00000156). Cancel again rather than wait out the timeout.
+        sent = self._send(CS, tesla_can, can_bus_party, CruiseButtons.CANCEL)
+        if sent is not None:
+          can_sends.append(sent)
+          self._stamp_spoof(CS)
+          self._note_cancel_tx(frame)
       elif not self.renorm_seen_standby:
         # Our cancel is in flight; ENABLED here just means the DI hasn't
         # processed it yet (~100 ms CAN latency) — wait for STANDBY before
@@ -159,15 +217,17 @@ class StockCCSpoofer:
           if sent is not None:
             can_sends.append(sent)
             self._stamp_spoof(CS, speed=True)
+            self.last_engage_try_frame = frame
       elif di_state == "ENABLED":
         # DN landed (or the DI resumed again) — ENGAGING re-checks staleness
         self.cc_engage_phase = _PHASE_ENGAGING
-      elif di_state == "STANDBY":
-        # DN not accepted yet — retry each slot until the timeout caps it
+      elif di_state == "STANDBY" and frame - self.last_engage_try_frame >= ENGAGE_RETRY_FRAMES:
+        # DN not accepted yet — retry until the timeout caps it
         sent = self._send(CS, tesla_can, can_bus_party, CruiseButtons.DECEL_SET)
         if sent is not None:
           can_sends.append(sent)
           self._stamp_spoof(CS, speed=True)
+          self.last_engage_try_frame = frame
     elif self.requested_button is not None and not self.cancel_pending and frame % 10 == 0:
       # No-pedal ACC speed press -- lowest priority: cancel and engage always win
       sent = self._send(CS, tesla_can, can_bus_party, self.requested_button)
@@ -193,6 +253,10 @@ class StockCCSpoofer:
     self.prev_di_cc_engaged = di_cc_engaged
 
     return can_sends
+
+  def _note_cancel_tx(self, frame):
+    self.last_cancel_tx_frame = frame
+    self.cancel_seen_landed = False
 
   def _set_speed_stale(self, CS):
     """DI ENABLED at a set speed far from the current speed = stale resume."""

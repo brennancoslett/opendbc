@@ -19,6 +19,13 @@ def get_safety_CP():
   return CarInterface.get_non_essential_params("TESLA_MODEL_Y")
 
 
+# No-pedal ACC: how long the DI may sit out of ENABLED, with nothing of ours in
+# flight to bring it back, before longitudinal is dropped. Long enough to ride
+# out a DI_state gap and our own cancel/re-engage flicker; short enough that a
+# CC the DI dropped doesn't leave openpilot showing an engaged speed control.
+DI_LOST_FRAMES = 150  # 1.5 s at 100 Hz
+
+
 class CarController(CarControllerBase):
   def __init__(self, dbc_names, CP):
     super().__init__(dbc_names, CP)
@@ -40,6 +47,8 @@ class CarController(CarControllerBase):
         self.preap_long = PreAPLongController()
         self.stock_cc = StockCCSpoofer()
         self.no_pedal_acc = NoPedalACCController()
+        # frames the DI has been out of ENABLED while no-pedal ACC holds long
+        self.di_lost_frames = 0
         self.tesla_can = init_preap_can(dbc_names, self.packers)
         self.radar_vin_idx = 0
       else:
@@ -47,6 +56,28 @@ class CarController(CarControllerBase):
 
       from opendbc.car.tesla.interface import CarInterface
       self.VM = VehicleModel(CarInterface.get_non_essential_params("TESLA_MODEL_S_HW3"))
+
+  def _sync_stock_cc_long(self, CS):
+    engagement = getattr(CS, "engagement", None)
+    if engagement is None:
+      return
+    if self.stock_cc.engage_failed:
+      engagement.handle_stock_cc_lost("engage failed")
+    holding_long = getattr(CS, "cruiseEnabled", False) and getattr(CS, "enableLongControl", False)
+    di_running = getattr(CS, "di_cruise_state", "OFF") in ("ENABLED", "OVERRIDE")
+    if holding_long and not di_running and self.stock_cc.cc_engage_phase == 0 and not self.stock_cc.cancel_pending:
+      self.di_lost_frames += 1
+    else:
+      self.di_lost_frames = 0
+    if self.CP.openpilotLongitudinalControl and self.di_lost_frames >= DI_LOST_FRAMES:
+      engagement.handle_stock_cc_lost("DI %s" % getattr(CS, "di_cruise_state", "OFF"))
+      self.di_lost_frames = 0
+    # Keep the controller-facing bridge coherent this frame; CarState refreshes
+    # these from the engagement FSM again on its next update.
+    CS.enableLongControl = engagement.enableLongControl
+    CS.enableJustCC = engagement.enableJustCC
+    CS.pedal_speed_kph = engagement.pedal_speed_kph
+    CS.longCtrlEvent = engagement.longCtrlEvent
 
   def update(self, CC, CS, now_nanos):
     if self.CP.carFingerprint == CAR.TESLA_MODEL_S_PREAP:
@@ -145,6 +176,11 @@ class CarController(CarControllerBase):
     can_sends.extend(self.stock_cc.update(CS, self.frame, self.tesla_can, CANBUS.party))
     if self.stock_cc.pcc_event:
       CS.pccEvent = self.stock_cc.pcc_event
+
+    # Without a pedal the stock CC is the speed control: keep the FSM's
+    # longitudinal intent in step with whether it is actually running.
+    if not nap_conf.use_pedal:
+      self._sync_stock_cc_long(CS)
 
     # Tinkla 0.6.6 donor contract: stream VIN/position/EPAS on 0x560
     # when radar is on. Empty VIN is 17 spaces (this-car passthrough);

@@ -128,8 +128,8 @@ class TestEngagePath:
     cs = make_cs(engage_needed=True, di_cruise_state="STANDBY")
     s.update(cs, frame=0, tesla_can=can, can_bus_party=CAN_BUS)
     cs.preap_cc_engage_needed = False
-    # Tick frames; SET_ACCEL fires on frame%10==0 while STANDBY
-    history = tick_until(s, cs, can, CAN_BUS, start_frame=1, n_frames=20)
+    # Tick frames; SET_ACCEL retries every ENGAGE_RETRY_FRAMES while STANDBY
+    history = tick_until(s, cs, can, CAN_BUS, start_frame=1, n_frames=40)
     fired = [f for f, sends in history if sends]
     assert len(fired) >= 1, "Should send SET_ACCEL while ENGAGING"
     can.create_action_request.assert_called_with(
@@ -317,7 +317,7 @@ class TestStaleResumeRenorm:
     s.update(cs, frame=0, tesla_can=can, can_bus_party=CAN_BUS)    # CANCEL -> RENORM
     # DI reaches STANDBY but ignores every DN press: overall timeout ends it
     cs.di_cruise_state = "STANDBY"
-    for f in range(10, 200, 10):
+    for f in range(10, 300, 10):
       s.update(cs, frame=f, tesla_can=can, can_bus_party=CAN_BUS)
     assert s.cc_engage_phase == 0
 

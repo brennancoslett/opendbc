@@ -161,12 +161,34 @@ DECEL_CANCEL_HUMAN_SETTLE_MS = 2500
 # ripple rather than a real demand to speed up.
 FLOOR_CLIMB_MAX_INTERVAL_MS = 10000
 
+# After any second-detent press (UP_2ND / DN_2ND, the driver's or ours) the DI
+# reads a first-detent press as a full 5 mph step for a while. Drive
+# 00000156--3d23a3e6e5 57-62 s: the driver's DN_2ND dropped the set 43 -> 38, our
+# UP_1ST 0.42 s later took it to 43 (+5, not +1), our DN_2ND took it back to 38,
+# and that repeated every 600 ms for five cycles. Every first-detent press made
+# 0.42-0.60 s after a second-detent one moved the set by 4-5; the next one
+# measured, at 1.2 s, moved it by 1. No automated press inside this window.
+SECOND_DETENT_SETTLE_MS = 1500
+
+# Hold band around a planner that is content with the current speed. The 1.0
+# model's request sits near zero and flips sign constantly while cruising, and
+# the DI already runs ~1 kph under its set: without a band, -0.01 walked the set
+# down one step and the next 0.00 had the ceiling floor walk it straight back up
+# (00000156 634-641 s: DN, UP, DN, UP at aReq -0.01..+0.10). Each press is a
+# small surge or sag, so dithering reads as jerky pacing. Inside the band the
+# set speed is left alone; outside it the existing logic runs unchanged. The
+# ceiling is still enforced inside it, and hard/unmet-decel cancels are checked
+# before it.
+HOLD_DECEL_DEADBAND = 0.06   # m/s^2: a request this small doesn't walk the set down
+HOLD_CLIMB_DEADBAND = 0.08   # m/s^2: nor does one this small let the floor walk it up
+
 # A/B telemetry cadence at the 100 Hz carcontroller clock.
 TLM_PERIOD_IN_FRAMES = 20    # 5 Hz while modulating (fine enough for accel dynamics)
 TLM_PERIOD_OUT_FRAMES = 100  # 1 Hz otherwise, so non-engagement stays visible cheaply
 
 # reason values that count as "no-pedal ACC is operating"
-_ACTIVE_REASONS = ("active", "hard_brake_cancel", "sustained_decel_cancel", "human_holdoff", "auto_spacing")
+_ACTIVE_REASONS = ("active", "hard_brake_cancel", "sustained_decel_cancel", "human_holdoff", "auto_spacing",
+                   "detent_settle", "hold")
 
 
 def _current_time_millis():
@@ -189,6 +211,7 @@ class NoPedalACCController:
   def __init__(self):
     self.last_auto_action_ms = 0
     self.last_floor_climb_ms = 0
+    self.last_second_detent_ms = -100000
     self.last_logged_button = None
     # telemetry scratch, refreshed every _decide()
     self._reason = "init"
@@ -219,12 +242,19 @@ class NoPedalACCController:
     self._log_telemetry(button, CC, CS, frame)
     if button is not None:
       self.last_auto_action_ms = _current_time_millis()
+      if button in (CruiseButtons.RES_ACCEL_2ND, CruiseButtons.DECEL_2ND):
+        self.last_second_detent_ms = self.last_auto_action_ms
     return button
 
   def _decide(self, CC, CS):
     self._reason = "active"
     self._desired_kph = None
     self._offset_kph = None
+    # The driver's own second-detent press arms the same settle window as ours.
+    # cruise_buttons is the physical stalk only: our spoofed frames are not
+    # read back into it.
+    if getattr(CS, "cruise_buttons", None) in (CruiseButtons.RES_ACCEL_2ND, CruiseButtons.DECEL_2ND):
+      self.last_second_detent_ms = _current_time_millis()
 
     # Engagement FSM must be in long mode (double-pull), openpilot long active
     if not (getattr(CS, "cruiseEnabled", False) and getattr(CS, "enableLongControl", False)):
@@ -299,6 +329,9 @@ class NoPedalACCController:
     if now - self.last_auto_action_ms < AUTO_ACTION_SPACING_MS:
       self._reason = "auto_spacing"
       return None
+    if now - self.last_second_detent_ms < SECOND_DETENT_SETTLE_MS:
+      self._reason = "detent_settle"
+      return None
 
     cc_set_kph = getattr(CS, "v_cruise_actual_kph", 0.0)
     ceiling_kph = getattr(CS, "pedal_speed_kph", 0.0)
@@ -340,7 +373,12 @@ class NoPedalACCController:
     # min(cc_set, vEgo) instead does NOT separate them: the set speed sits
     # ~1 kph above vEgo in both.
     floor_applied = False
-    if a_req >= 0.0:
+    if -HOLD_DECEL_DEADBAND < a_req < HOLD_CLIMB_DEADBAND:
+      # Content planner: leave the set speed where it is. calc_button still
+      # caps the target at the ceiling, so a set above it is still stepped down.
+      desired_kph = cc_set_kph
+      self._reason = "hold"
+    elif a_req >= 0.0:
       half_kph, _ = get_cc_step_kph(CS.speed_units == "MPH")
       if desired_kph >= cc_set_kph:
         # Planner wants to gain on the current set. One step above it (+ a hair

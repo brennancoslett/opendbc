@@ -81,6 +81,19 @@ class PreAPEngagement:
     self.pedal_unavailable = True
     self._drop_longitudinal_keep_lateral()
 
+  def handle_stock_cc_lost(self, reason):
+    """Stock CC isn't running while the FSM holds longitudinal: drop long, keep lateral.
+
+    Without a pedal the DI's own cruise is the only speed control. If it never
+    came up (engage failed) or has gone away (DI cancelled, or our hand-off
+    cancel with no brake to follow), keeping enableLongControl would show the
+    driver an engaged speed control that nothing is running. Dropping it raises
+    the ordinary cruise-disabled prompt; a fresh double-pull re-arms.
+    """
+    if self.cruiseEnabled and self.enableLongControl:
+      carlog.warning("PreAP stock CC lost (%s) -- dropping longitudinal, keeping lateral", reason)
+      self._drop_longitudinal_keep_lateral()
+
   def handle_steering_disengage(self, steering_disengage):
     """Reset engagement on steering disengage rising edge."""
     if steering_disengage and not self.prev_steering_disengage:
