@@ -161,11 +161,10 @@ class CarController(CarControllerBase):
         if vacc_button == CruiseButtons.CANCEL:
           CS.preap_cc_cancel_needed = True
           if self.no_pedal_acc.brake_handoff_edge:
-            # Distinct "ACC can't slow -- you brake" chime at the decision moment
-            # (~200 ms before the DI actually drops). Set here, not in stock_cc,
-            # so it only fires when the cancel is really transmitted. Whether it
-            # sounds is the driver's choice (NAPNoPedalACCBrakeChime, checked
-            # in openpilot's car events); the edge itself is always logged.
+            # Braking hand-off edge, at the decision moment (~200 ms before
+            # the DI actually drops). Set here, not in stock_cc, so it only
+            # fires when the cancel is really transmitted. openpilot shows the
+            # pedal-mode "regen limit, press brake" prompt for it.
             CS.pccEvent = "noPedalAccBrakeHandoff"
         else:
           self.stock_cc.request_button(vacc_button)
